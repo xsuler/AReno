@@ -201,7 +201,7 @@ def test_text_rendering_boundaries_and_option_order():
     assert '## State\n" x "\n## Decision schema\nanswer:  Which? ' in prompt
     assert row.features["names"] == ["blue", "red"]
     assert row.features["target"] == [0.1, 0.9]
-    assert "    A = blue: None\n    B = red: hot\n  color\n" in prompt
+    assert "    A = blue: None\n    B = red: hot\n  color<|im_end|>\n" in prompt
     assert prompt.endswith('assistant\n<think>\n\n</think>\n\n{\n    "answer": "<decision>"\n}<|im_end|>\n')
     assert row.tokens[row.features["position"] + 1] == MARKER_ID
     multi = {"state": "x", "questions": {"c": choice, "ok": {"type": "noul"}}}
@@ -276,6 +276,41 @@ def test_budget_probe_recovers_from_oom():
             raise torch.cuda.OutOfMemoryError
 
     assert choose_budget(None, rows, 4096, encode=probe) == 512
+
+
+def test_feature_cache_scores_shared_prompts_once_and_preserves_partial_labels(monkeypatch):
+    from areno.experimental.sage import cache
+
+    def field(tokens, positions, index):
+        return TrainSequence(tokens=tokens, features={"positions": positions, "field": index})
+
+    rows = [
+        field([2, 4, 6, 8], [1, 3], 0),
+        field([2, 4, 6, 8], [1, 3], 1),
+        field([5, 7, 9], [0, 2], 1),
+        field([3, 6], [1], 0),
+    ]
+    calls = []
+
+    def features(ids, lengths, positions):
+        calls.append(lengths.tolist())
+        return ids.gather(1, positions).reshape(-1, 1)
+
+    stream = SimpleNamespace(
+        device=torch.device("cpu"),
+        config=SimpleNamespace(num_hidden_layers=1),
+        load=lambda progress: progress(1),
+        embed=lambda x: x,
+        features=features,
+        layers=[],
+        table=None,
+    )
+    monkeypatch.setattr(cache, "choose_budget", lambda stream, rows, maximum: maximum)
+    events = []
+    cache.prepare_features(stream, rows, batch_tokens=12, report=events.append)
+    assert calls == [[2, 3, 4]]
+    assert [r.features["hidden"].item() for r in rows] == [4, 8, 9, 6]
+    assert events[-1]["done"] == len(rows)
 
 
 def test_native_sage_matches_noncausal_reference_and_restores_gradients(tmp_path):

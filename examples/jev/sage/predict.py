@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from areno import LoraConfig
-from areno.experimental.sage.cache import blocks, inputs, limit_memory
+from areno.experimental.sage.cache import inputs, limit_memory
 from areno.experimental.sage.protocol import SageProtocol
 from areno.models.qwen3_5.sage import TARGETS, DecisionTail, SageBackbone
 
@@ -36,14 +36,13 @@ def main():
     if args.adapter:
         tail.restore(args.adapter)
     results = []
-    for group in blocks(rows, 1536):
-        ids, lengths, positions = inputs(group, device)
-        hidden = stream.features(stream.embed(ids), lengths, positions)
-        counts = torch.tensor([len(r.features["names"]) for r in group], device=device)
-        p = (tail(hidden, counts) / tail.decision["temperature"]).softmax(-1)
-        for row, probabilities in zip(group, p.tolist(), strict=True):
-            names = row.features["names"]
-            results.append(dict(zip(names, probabilities[: len(names)], strict=True)))
+    ids, lengths, positions = inputs(rows[:1], device)
+    hidden = stream.features(stream.embed(ids), lengths, positions)
+    counts = torch.tensor([len(r.features["names"]) for r in rows], device=device)
+    p = (tail(hidden, counts) / tail.decision["temperature"]).softmax(-1)
+    for row, probabilities in zip(rows, p.tolist(), strict=True):
+        names = row.features["names"]
+        results.append(dict(zip(names, probabilities[: len(names)], strict=True)))
     print(json.dumps(dict(zip(questions, results, strict=True)), ensure_ascii=False, indent=2))
 
 

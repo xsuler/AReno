@@ -44,13 +44,14 @@ def blocks(rows: list[TrainSequence], budget: int):
 def inputs(rows, device):
     ids = pad_sequence([torch.tensor(row.tokens) for row in rows], batch_first=True)
     lengths = torch.tensor([len(row.tokens) for row in rows], device=device)
-    positions = torch.tensor([row.features["position"] for row in rows], device=device)
+    positions = pad_sequence([torch.tensor(row.features["positions"]) for row in rows], batch_first=True).to(device)
     return ids, lengths, positions
 
 
 def _encode(stream, rows):
     ids, lengths, positions = inputs(rows, stream.device)
-    return stream.features(stream.embed(ids), lengths, positions).cpu()
+    values = stream.features(stream.embed(ids), lengths, positions)
+    return values.view(len(rows), positions.size(1), -1).cpu()
 
 
 def choose_budget(stream, rows, maximum: int, *, encode=_encode) -> int:
@@ -83,7 +84,12 @@ def choose_budget(stream, rows, maximum: int, *, encode=_encode) -> int:
 @torch.no_grad()
 def prepare_features(stream, rows: list[TrainSequence], *, batch_tokens: int, report) -> float:
     start = time.perf_counter()
-    ordered = sorted(rows, key=lambda r: len(r.tokens))
+    # Every field of a request has the same complete prompt. Run it once and
+    # distribute the marker states by field index, including partial labels.
+    prompts: dict[tuple[int, ...], list[TrainSequence]] = {}
+    for row in rows:
+        prompts.setdefault(tuple(row.tokens), []).append(row)
+    ordered = sorted((fields[0] for fields in prompts.values()), key=lambda r: len(r.tokens))
     depth = stream.config.num_hidden_layers
 
     def loaded(layer):
@@ -92,7 +98,7 @@ def prepare_features(stream, rows: list[TrainSequence], *, batch_tokens: int, re
 
     stream.load(loaded)
     budget = choose_budget(stream, ordered, batch_tokens)
-    report({"phase": "cache", "batch_tokens": budget, "rows": len(rows)})
+    report({"phase": "cache", "batch_tokens": budget, "rows": len(rows), "prompts": len(ordered)})
     # Sorting by length limits wasted padding. Splitting after OOM also covers
     # attention workspaces whose size varies nonlinearly with row count.
     done = 0
@@ -109,9 +115,11 @@ def prepare_features(stream, rows: list[TrainSequence], *, batch_tokens: int, re
             continue
         if not torch.isfinite(features).all():
             raise FloatingPointError("non-finite frozen Sage features")
-        for row, value in zip(group, features, strict=True):
-            row.features["hidden"] = value
-        done += len(group)
+        for row, values in zip(group, features, strict=True):
+            fields = prompts.pop(tuple(row.tokens))
+            for question in fields:
+                question.features["hidden"] = values[question.features["field"]]
+            done += len(fields)
         if not pending or len(pending) % 10 == 0:
             report(
                 {

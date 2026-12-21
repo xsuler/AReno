@@ -170,6 +170,7 @@ class SageProtocol:
                     "names": names,
                     "field": i,
                     "position": positions[i],
+                    "positions": positions,
                     "target": _distribution(targets[key], names) if targets is not None else None,
                 },
             )
