@@ -87,6 +87,28 @@ def test_registration_remains_opt_in(tmp_path):
     assert batches == [3, 2]
 
 
+def test_resume_skips_shuffled_batches_before_feature_extraction(tmp_path):
+    seen = []
+    events = []
+    trainer = build_trainer(
+        SageConfig(tmp_path, batch_size=2, mini_bs=2, epochs=2),
+        instance=SimpleNamespace(train=lambda *a, **kw: {}),
+        dataset=[TrainSequence(tokens=[i]) for i in range(5)],
+        reward_fn=None,
+        loss_fn=sage_loss,
+    )
+
+    def capture(rows):
+        seen.append([row.tokens[0] for row in rows])
+        return True
+
+    assert trainer.fit(prepare_batch=capture) == 6
+    expected = seen[4:]
+    seen.clear()
+    assert trainer.fit(prepare_batch=capture, start_step=4, on_step=events.append) == 6
+    assert seen == expected and [e["step"] for e in events] == [5, 6]
+
+
 def test_hosted_run_snapshots_skip_duplicate_last_step_and_disk(tmp_path, monkeypatch):
     from areno.experimental.sage import __main__ as runner
 
@@ -152,6 +174,17 @@ def test_hosted_run_snapshots_skip_duplicate_last_step_and_disk(tmp_path, monkey
     assert versions == [(2, {"test": b"bytes"})] and final == {"test": b"bytes"}
     assert summary["steps"] == 4 and summary["reload_equal"] and summary["mean_step_seconds"] == 0.25
     assert report["adapted"]["samples"] == 2
+    with pytest.raises(ValueError, match="requires a checkpoint"):
+        runner.run(args, start_step=2)
+    resumed = []
+    summary, _, _ = runner.run(
+        args,
+        initial_checkpoint=final,
+        start_step=2,
+        on_event=lambda event: resumed.append(event["step"]) if "step" in event else None,
+        on_checkpoint=lambda *_: None,
+    )
+    assert resumed == [3, 4] and summary["mean_step_seconds"] == 0.25
     completed = []
     for requested in (0, 3, 4):
         completed.clear()

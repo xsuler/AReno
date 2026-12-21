@@ -51,9 +51,10 @@ def _batch(model, rows: list[TrainSequence]):
 class SageBackend(Backend):
     """Update only the decision tail; the shared feature prefix stays frozen."""
 
-    def __init__(self, model, config: SageConfig, train_size: int, base_ref: str):
+    def __init__(self, model, config: SageConfig, train_size: int, base_ref: str, *, start_step: int = 0):
         self.model, self.config, self.base_ref = model, config, base_ref
         self.total = math.ceil(train_size / config.batch_size) * config.epochs
+        self.start_step = start_step
         self.params = [p for p in model.parameters() if p.requires_grad]
 
     @classmethod
@@ -74,7 +75,7 @@ class SageBackend(Backend):
         size = len(batch_data)
         if not size or mini_bs < 1 or gradient_accumulation_steps is not None:
             raise ValueError("an entire nonempty batch must correspond to one optimizer step")
-        lr = self.config.lr * _schedule(ctx.global_step, self.total)
+        lr = self.config.lr * _schedule(self.start_step + ctx.global_step, self.total)
         self.optimizer.param_groups[0]["lr"] = lr
         self.optimizer.zero_grad(set_to_none=True)
         totals = self.model.readout.new_zeros(2)
@@ -108,7 +109,7 @@ class SageTrainer:
             raise ValueError("expected labeled decision rows and no reward function")
         self.config, self.instance, self.dataset, self.loss_fn = config, instance, dataset, loss_fn
 
-    def fit(self, *, on_step: Callable[[dict], None] | None = None, prepare_batch=None):
+    def fit(self, *, on_step: Callable[[dict], None] | None = None, prepare_batch=None, start_step: int = 0):
         cfg = self.config
         rng = random.Random(cfg.seed)
         rows = list(self.dataset)
@@ -118,6 +119,10 @@ class SageTrainer:
             for epoch in range(cfg.epochs):
                 rng.shuffle(rows)
                 for i in range(0, len(rows), cfg.batch_size):
+                    # Replay the seeded shuffle without computing features for completed batches.
+                    if step < start_step:
+                        step += 1
+                        continue
                     batch = sorted(rows[i : i + cfg.batch_size], key=lambda row: len(row.tokens))
                     start = time.perf_counter()
                     if prepare_batch is not None and not prepare_batch(batch):

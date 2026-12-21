@@ -70,8 +70,12 @@ def run(
     on_checkpoint: Callable[[int, dict[str, bytes]], None] | None = None,
     save_interval: int = 0,
     should_stop: Callable[[], bool] | None = None,
+    initial_checkpoint: dict[str, bytes] | None = None,
+    start_step: int = 0,
 ) -> tuple[dict, dict | None, dict[str, bytes] | None]:
-    """A checkpoint sink keeps both periodic and final model weights off disk."""
+    """Restore weights before building AdamW. A nonzero cursor requires the same data, seed and batch size."""
+    if start_step < 0 or (start_step and not initial_checkpoint):
+        raise ValueError("a nonzero start step requires a checkpoint")
     if save_interval < 0 or (save_interval and on_checkpoint is None):
         raise ValueError("a positive interval requires a checkpoint sink")
     args = parse_args(argv)
@@ -102,6 +106,9 @@ def run(
         load_seconds = load_backbone(stream, report)
         splits = inputs.result()
     rows = [row for group in splits.values() for row in group]
+    total_steps = math.ceil(len(splits["train"]) / cfg.batch_size) * cfg.epochs
+    if start_step >= total_steps:
+        raise ValueError("checkpoint already covers every training batch")
     lora = LoraConfig(rank=args.rank, alpha=2 * args.rank, target_modules=TARGETS)
     summary = {
         "gpu": torch.cuda.get_device_name(device),
@@ -125,6 +132,8 @@ def run(
         "batch_size": cfg.batch_size,
         "mini_bs": cfg.mini_bs,
         "batch_tokens": args.batch_tokens,
+        "start_step": start_step,
+        "from_checkpoint": initial_checkpoint is not None,
     }
     report({"phase": "init", "pid": os.getpid(), **summary})
     features = FeatureStream(
@@ -137,26 +146,29 @@ def run(
     summary["prompt_tokens"] = features.tokens
     # The frozen forward stops before the first trainable projection of the last layer.
     tail = DecisionTail(stream, protocol.config.copy(), lora, cfg.seed)
+    if initial_checkpoint is not None:
+        tail.restore(initial_checkpoint)
     summary["trainable_parameters"] = sum(p.numel() for p in tail.parameters() if p.requires_grad)
     sdk = Trainer(
         world_size=1,
         model_path=str(args.ckpt),
         backend_type=CUDA,
         input_components=BackendRuntimeComponents(tokenizer=protocol.tokenizer),
-        backend_factory=partial(SageBackend, tail, cfg, len(splits["train"]), MODEL),
+        backend_factory=partial(SageBackend, tail, cfg, len(splits["train"]), MODEL, start_step=start_step),
         metrics_log_dir=str(cfg.save_path / "tensorboard"),
     )
     loop = build_trainer(
         cfg, instance=sdk, dataset=splits["train"], reward_fn=None, loss_fn=get_algorithm(cfg.algo).make_loss_fn(cfg)
     )
-    total_steps = math.ceil(len(splits["train"]) / cfg.batch_size) * cfg.epochs
     update_seconds = 0.0
+    train_tokens = 0
 
     def step_complete(event: dict) -> None:
-        nonlocal update_seconds
+        nonlocal update_seconds, train_tokens
+        train_tokens += event["tokens"]
         update_seconds += event["step_train_time_s"]
         event["feature_seconds"] = features.seconds
-        if event["step"] == 1:
+        if event["step"] == start_step + 1:
             summary["first_step_seconds"] = time.perf_counter() - start
         if on_event is not None:
             on_event(event)
@@ -169,20 +181,22 @@ def run(
         sdk.init()
         training = time.perf_counter()
         summary["steps"] = loop.fit(
-            on_step=step_complete, prepare_batch=lambda batch: features.ensure(batch, should_stop)
+            on_step=step_complete,
+            prepare_batch=lambda batch: features.ensure(batch, should_stop),
+            start_step=start_step,
         )
         torch.cuda.synchronize(device)
         summary["train_seconds"] = time.perf_counter() - training
-        summary["mean_step_seconds"] = update_seconds / max(1, summary["steps"])
+        updates = summary["steps"] - start_step
+        summary["mean_step_seconds"] = update_seconds / max(1, updates)
         if summary["steps"] == total_steps:
             report({"phase": "validating", "steps": summary["steps"]})
         if summary["steps"] != total_steps or not features.ensure(splits["dev"] + splits["test"], should_stop):
             summary.update(stopped=True, feature_seconds=features.seconds)
-            if summary["steps"] and on_checkpoint is None:
+            if updates and on_checkpoint is None:
                 sdk.save_checkpoint(str(cfg.save_path / "final"))
-            return summary, None, tail.snapshot(MODEL) if summary["steps"] and on_checkpoint else None
+            return summary, None, tail.snapshot(MODEL) if updates and on_checkpoint else None
         summary["feature_seconds"] = features.seconds
-        train_tokens = sum(len(row.tokens) for row in splits["train"]) * cfg.epochs
         summary["train_tokens_per_second"] = train_tokens / summary["train_seconds"]
         report({"phase": "trained", "steps": summary["steps"], "mean_step_seconds": summary["mean_step_seconds"]})
         dev = predictions(tail, splits["dev"], cfg.mini_bs)
