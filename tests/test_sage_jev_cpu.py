@@ -313,7 +313,26 @@ def test_feature_cache_scores_shared_prompts_once_and_preserves_partial_labels(m
     assert events[-1]["done"] == len(rows)
 
 
-def test_native_sage_matches_noncausal_reference_and_restores_gradients(tmp_path):
+def test_long_prompt_does_not_inflate_short_batches(monkeypatch):
+    from areno.experimental.sage import cache
+
+    calls = []
+    prompts = [TrainSequence(tokens=[1] * n, features={"positions": [1], "field": 0}) for n in (100, 110, 8193, 32768)]
+    stream = SimpleNamespace(
+        config=SimpleNamespace(num_hidden_layers=1), layers=[], table=None, load=lambda progress: progress(1)
+    )
+
+    def encode(stream, rows):
+        calls.append([len(r.tokens) for r in rows])
+        return torch.zeros((len(rows), 1, 4))
+
+    monkeypatch.setattr(cache, "_encode", encode)
+    monkeypatch.setattr(cache, "choose_budget", lambda stream, rows, maximum: maximum)
+    cache.prepare_features(stream, prompts, batch_tokens=32768, report=lambda event: None)
+    assert calls == [[100, 110], [8193], [32768]]
+
+
+def test_native_sage_matches_noncausal_reference_and_restores_gradients(tmp_path, monkeypatch):
     pytest.importorskip("triton")
     from safetensors.torch import save_file
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextConfig, Qwen3_5TextModel
@@ -362,6 +381,17 @@ def test_native_sage_matches_noncausal_reference_and_restores_gradients(tmp_path
     rows = stream.features(stream.embed(ids), lens, markers)
     pairs = stream.features(stream.embed(ids), lens, torch.stack([markers, markers - 1], dim=1))
     torch.testing.assert_close(pairs[::2], rows)
+    # Force the bounded-memory path across multiple tiles and the final short tail.
+    from areno.models.qwen3_5 import sage
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sage, "_LONG_THRESHOLD", 3)
+        patch.setattr(sage, "_LONG_TILE", 2)
+        embedded = stream.embed(ids)
+        torch.testing.assert_close(stream.features(embedded, lens, markers), rows, atol=3e-5, rtol=1e-4)
+        tiled_pairs = stream.features(embedded, lens, torch.stack([markers, markers - 1], dim=1))
+        torch.testing.assert_close(tiled_pairs, pairs, atol=3e-5, rtol=1e-4)
+        torch.testing.assert_close(embedded, stream.embed(ids))
     with torch.no_grad():
         expected = []
         for row, length in zip(ids, lens, strict=True):

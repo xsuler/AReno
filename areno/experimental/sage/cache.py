@@ -97,12 +97,18 @@ def prepare_features(stream, rows: list[TrainSequence], *, batch_tokens: int, re
             report({"phase": "load", "layer": layer, "layers": depth})
 
     stream.load(loaded)
-    budget = choose_budget(stream, ordered, batch_tokens)
+    # A single long prompt must not increase the padded batch size for short prompts.
+    cutoff = min(batch_tokens, 4096)
+    regular = [r for r in ordered if len(r.tokens) <= cutoff]
+    long_rows = ordered[len(regular) :]
+    if len(ordered[-1].tokens) > batch_tokens:
+        raise ValueError("feature token budget is smaller than the longest prompt")
+    budget = choose_budget(stream, regular, cutoff) if regular else cutoff
     report({"phase": "cache", "batch_tokens": budget, "rows": len(rows), "prompts": len(ordered)})
     # Sorting by length limits wasted padding. Splitting after OOM also covers
     # attention workspaces whose size varies nonlinearly with row count.
     done = 0
-    pending = list(blocks(ordered, budget))[::-1]
+    pending = [[r] for r in reversed(long_rows)] + list(blocks(regular, budget))[::-1]
     while pending:
         group = pending.pop()
         try:

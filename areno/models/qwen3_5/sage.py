@@ -26,6 +26,9 @@ from areno.models.qwen3_5.checkpoint import _load_layer
 from areno.models.qwen3_5.model import Qwen35DecoderLayer, Qwen35FullAttention
 from areno.models.registry import config_from_hf
 
+_LONG_TILE = 1024
+_LONG_THRESHOLD = 4096
+
 TARGETS = ("o_proj", "gate_proj", "up_proj", "down_proj")
 
 
@@ -59,14 +62,47 @@ def _full(attn, x, mask, positions, last=None):
     return (y.transpose(1, 2) * gate.sigmoid()).flatten(-2)
 
 
-def _delta(attn, x):
+def _long_attention(attn, x, mask, positions, last, tile):
+    """Keep all real keys visible. Slice only queries and avoid a full-length gate tensor."""
+    qwidth, kwidth, vwidth = attn.qkv_proj.local_out_features
+    weight = attn.qkv_proj.weight
+    dim = attn.head_dim
+    k, v = F.linear(x, weight[qwidth:]).split((kwidth, vwidth), -1)
+    k = _norm(k.unflatten(-1, (-1, dim)), attn.k_norm)
+    k, _ = attn.rope(k, k, positions)
+    repeat = attn.local_heads // k.size(2)
+    keys = k.transpose(1, 2).repeat_interleave(repeat, 1)
+    values = v.unflatten(-1, (-1, dim)).transpose(1, 2).repeat_interleave(repeat, 1)
+
+    def attend(inputs, pos):
+        qg = F.linear(inputs, weight[:qwidth])
+        q, gate = qg.view(*inputs.shape[:2], attn.local_heads, 2, dim).unbind(3)
+        q = _norm(q, attn.q_norm)
+        q, _ = attn.rope(q, q, pos)
+        y = F.scaled_dot_product_attention(q.transpose(1, 2), keys, values, attn_mask=mask, is_causal=False)
+        return (y.transpose(1, 2) * gate.sigmoid()).flatten(-2)
+
+    if last is not None:
+        return attend(x[last], last[1])
+    for start in range(0, x.size(1), tile):
+        sl = slice(start, start + tile)
+        x[:, sl] = _linear(attn.o_proj, attend(x[:, sl], positions[:, sl]))
+    return x
+
+
+def _delta(attn, x, carry=None):
     """Rows are right-padded, so padded positions can never affect earlier valid scan outputs."""
     qkv, z = _linear(attn.in_proj_qkvz, x).split((2 * attn.key_dim + attn.value_dim, attn.value_dim), -1)
     b, a = _linear(attn.in_proj_ba, x).chunk(2, -1)
     # Four taps of a causal, depthwise convolution. Use the same tensor layout
     # on CPU and on a CUDA worker without the optional compiled extensions.
     taps = attn.conv1d_weight[:, 0]
-    padded = F.pad(qkv, (0, 0, taps.size(1) - 1, 0))
+    if carry is None:
+        padded = F.pad(qkv, (0, 0, taps.size(1) - 1, 0))
+    else:
+        history, states, indices = carry
+        padded = torch.cat((history, qkv), dim=1)
+        history.copy_(padded[:, -history.size(1) :])
     conv = padded[:, : x.size(1)] * taps[:, 0]
     for i in range(1, taps.size(1)):
         conv = torch.addcmul(conv, padded[:, i : i + x.size(1)], taps[:, i])
@@ -87,22 +123,27 @@ def _delta(attn, x):
             k=k,
             v=v,
             b=b,
-            initial_state_source=None,
-            initial_state_indices=None,
+            initial_state_source=None if carry is None else states,
+            initial_state_indices=None if carry is None else indices,
             use_qk_l2norm_in_kernel=True,
-            disable_state_update=True,
+            disable_state_update=carry is None,
             value_tile=8,
         )
     else:
         from areno.accel.native_delta import _differentiable_block
 
-        state = x.new_zeros((attn.num_value_heads, attn.head_v_dim, attn.head_k_dim), dtype=torch.float32)
-        y = torch.stack(
-            [
-                _differentiable_block(*row, attn.A_log, attn.dt_bias, state, None)[0]
-                for row in zip(q, k, v, a, b, strict=True)
-            ]
-        )
+        outputs = []
+        for i, row in enumerate(zip(q, k, v, a, b, strict=True)):
+            state = (
+                states[i]
+                if carry is not None
+                else x.new_zeros((attn.num_value_heads, attn.head_v_dim, attn.head_k_dim), dtype=torch.float32)
+            )
+            result, state = _differentiable_block(*row, attn.A_log, attn.dt_bias, state, None)
+            outputs.append(result)
+            if carry is not None:
+                states[i].copy_(state)
+        y = torch.stack(outputs)
     y = F.rms_norm(y.float(), (attn.head_v_dim,), eps=attn.eps).to(x.dtype) * attn.norm_weight
     gated = y.flatten(-2) * F.silu(z.float())
     return _linear(attn.out_proj, gated.to(x.dtype))
@@ -172,12 +213,47 @@ class SageBackbone:
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
         return F.embedding(ids.cpu(), self.table).to(self.device)
 
+    def _long_features(self, hidden, mask, pos, last):
+        # Reuse two hidden-state buffers. Only attention needs global keys and values.
+        hidden = hidden.clone()
+        x = torch.empty_like(hidden)
+        tile = _LONG_TILE
+        for layer in self.layers:
+            a = layer.attention
+            for i in range(0, hidden.size(1), tile):
+                sl = slice(i, i + tile)
+                x[:, sl] = _norm(hidden[:, sl], layer.input_layernorm)
+            if isinstance(a, Qwen35FullAttention):
+                final = layer.layer_idx == self.config.num_hidden_layers - 1
+                y = _long_attention(a, x, mask, pos, last if final else None, tile)
+                if final:
+                    return torch.cat((hidden[last], y), -1).flatten(0, 1)
+            else:
+                # The convolution window and FP32 recurrent state span tile boundaries.
+                n = x.size(0)
+                carry = (
+                    x.new_zeros((n, a.conv1d_weight.size(-1) - 1, 2 * a.key_dim + a.value_dim)),
+                    x.new_zeros((n, a.num_value_heads, a.head_v_dim, a.head_k_dim), dtype=torch.float32),
+                    torch.arange(n, device=x.device),
+                )
+                for i in range(0, hidden.size(1), tile):
+                    sl = slice(i, i + tile)
+                    x[:, sl] = _delta(a, x[:, sl].contiguous(), carry)
+            hidden.add_(x)
+            for i in range(0, hidden.size(1), tile):
+                block = hidden[:, i : i + tile]
+                gate, up = _linear(layer.mlp.gate_up_proj, _norm(block, layer.post_attention_layernorm)).chunk(2, -1)
+                block.add_(_linear(layer.mlp.down_proj, F.silu(gate) * up))
+        raise RuntimeError("load the backbone before extracting features")
+
     @torch.no_grad()
     def features(self, hidden: torch.Tensor, lengths: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Return the residual and attention output immediately preceding each decision marker."""
         pos = self.positions[:, : hidden.size(1)]
         mask = pos[:, None, None, :] < lengths[:, None, None, None]
         last = (torch.arange(len(lengths), device=hidden.device)[:, None], positions.view(len(lengths), -1))
+        if hidden.size(1) > _LONG_THRESHOLD:
+            return self._long_features(hidden, mask, pos, last)
         for layer in self.layers:
             x = _norm(hidden, layer.input_layernorm)
             a = layer.attention
