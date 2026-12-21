@@ -11,7 +11,8 @@ def initialize_qwen35_lora(model, requested, config, seed, runtime_state, slots)
     prefix = "language_model." if language is not model else ""
     matched = set()
     for index, layer in enumerate(language.layers):
-        layer_prefix = f"{prefix}layers.{index}"
+        # An extracted decision suffix retains its checkpoint layer number.
+        layer_prefix = f"{prefix}layers.{getattr(layer, 'layer_idx', index)}"
         attention = layer.attention
         if isinstance(attention, Qwen35FullAttention):
             attention_prefix = f"{layer_prefix}.self_attn"

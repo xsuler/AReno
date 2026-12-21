@@ -5,26 +5,25 @@ from __future__ import annotations
 import json
 import math
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from torch.nn.utils.rnn import pad_sequence
 
 from areno.api.backend.base import Backend, BackendCapabilities
 from areno.api.models import TrainSequence
-from areno.experimental.strands.cache import hidden_rows, layout
 
 
 @dataclass(frozen=True)
-class StrandsConfig:
+class WeMMConfig:
     save_path: Path
     batch_size: int = 64
     mini_bs: int = 16
     epochs: int = 1
     lr: float = 1e-4
     seed: int = 20260920
-    algo: str = "strands-jev"
+    algo: str = "wemm-jev"
 
     def __post_init__(self):
         if not 0 < self.mini_bs <= self.batch_size or self.epochs < 1 or not 0 < self.lr < math.inf:
@@ -40,35 +39,35 @@ def _schedule(step: int, total: int) -> float:
 
 def _batch(model, rows: list[TrainSequence]):
     device = model.readout.device
-    hidden = pad_sequence(hidden_rows(rows), batch_first=True).to(device, non_blocking=True)
+    hidden = torch.stack([r.features["hidden"] for r in rows]).to(device, non_blocking=True)
     targets = [row.features["target"] for row in rows]
     counts = torch.tensor([len(values) for values in targets], device=device)
     padded = [values + [0.0] * (model.readout.size(0) - len(values)) for values in targets]
     target = torch.tensor(padded, dtype=torch.float32, device=device)
-    return model(hidden, *layout(rows, device), counts), target
+    return model(hidden, counts), target
 
 
-class StrandsBackend(Backend):
+class WeMMBackend(Backend):
     """Keep frozen feature extraction outside the optimizer's lifetime."""
 
-    def __init__(self, model, config: StrandsConfig, train_size: int, base_ref: str):
+    def __init__(self, model, config: WeMMConfig, train_size: int, base_ref: str):
         self.model, self.config, self.base_ref = model, config, base_ref
         self.total = math.ceil(train_size / config.batch_size) * config.epochs
         self.params = [p for p in model.parameters() if p.requires_grad]
 
     @classmethod
     def capabilities(cls):
-        return BackendCapabilities(algorithms=frozenset({"strands-jev"}))
+        return BackendCapabilities(algorithms=frozenset({"wemm-jev"}))
 
     def initialize(self, ctx):
         if ctx.world_size != 1:
-            raise ValueError("Strands JEV requires one device")
+            raise ValueError("WeMM JEV requires one device")
         self.optimizer = torch.optim.AdamW(
             self.params, lr=self.config.lr, weight_decay=0.0, fused=self.model.readout.is_cuda
         )
 
     def rollout_batch(self, *args, **kwargs):
-        raise NotImplementedError("Strands JEV is an offline decision model")
+        raise NotImplementedError("WeMM JEV is an offline decision model")
 
     def train(self, ctx, batch_data, loss_fn, mini_bs, gradient_accumulation_steps=None):
         size = len(batch_data)
@@ -100,15 +99,15 @@ class StrandsBackend(Backend):
         self.optimizer = None
 
 
-class StrandsTrainer:
-    def __init__(self, config: StrandsConfig, *, instance, dataset, reward_fn, loss_fn):
-        if not isinstance(config, StrandsConfig):
-            raise ValueError("use python -m areno.experimental.strands for the streamed Strands backend")
+class WeMMTrainer:
+    def __init__(self, config: WeMMConfig, *, instance, dataset, reward_fn, loss_fn):
+        if not isinstance(config, WeMMConfig):
+            raise ValueError("use python -m areno.experimental.wemm for the WeMM-JEV backend")
         if not dataset or reward_fn is not None:
             raise ValueError("expected labeled decision rows and no reward function")
         self.config, self.instance, self.dataset, self.loss_fn = config, instance, dataset, loss_fn
 
-    def fit(self):
+    def fit(self, *, on_step: Callable[[dict], None] | None = None):
         cfg = self.config
         rng = random.Random(cfg.seed)
         rows = list(self.dataset)
@@ -124,6 +123,8 @@ class StrandsTrainer:
                     result.update(step=step, epoch=epoch, tokens=sum(len(row.tokens) for row in batch))
                     handle.write(json.dumps(result, allow_nan=False) + "\n")
                     handle.flush()
+                    if on_step is not None:
+                        on_step(result)
                     if step <= 2 or step % 10 == 0:
                         print(json.dumps(result), flush=True)
         return step
@@ -152,14 +153,14 @@ def calibrate(logits, targets) -> float:
 
 @torch.no_grad()
 def evaluate(logits, target, temperature):
-    from areno.experimental.strands import strands_loss
+    from areno.experimental.wemm import wemm_loss
 
     scaled = logits / temperature
     probs = scaled.softmax(-1)
     return {
         "samples": len(target),
         "accuracy": float((probs.argmax(-1) == target.argmax(-1)).float().mean()),
-        "nll": float(strands_loss(target, scaled)),
+        "nll": float(wemm_loss(target, scaled)),
         "brier": float((probs - target).square().sum(-1).mean()),
         "temperature": float(temperature),
     }

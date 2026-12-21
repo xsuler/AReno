@@ -123,7 +123,7 @@ areno train \
   --save-path outputs/qwen3-jev
 ```
 
-For a Strands Decider v2 checkpoint, see the [31B single-GPU JEV training example](examples/jev/strands/README.md).
+For WeMM-JEV 27B on one 24 GiB GPU, see the [INT4 decision training example](examples/jev/wemm/README.md).
 
 ### Python SDK
 

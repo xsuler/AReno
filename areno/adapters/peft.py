@@ -22,6 +22,12 @@ def load_peft_adapter(registry: AdapterRegistry, path: str | Path) -> None:
 
     input_path = Path(path)
     tensors = load_file(input_path / "adapter_model.safetensors", device="cpu")
+    load_peft_tensors(registry, tensors)
+
+
+@torch.no_grad()
+def load_peft_tensors(registry: AdapterRegistry, tensors: dict[str, torch.Tensor]) -> None:
+    """Validate and load a PEFT tensor mapping, including checkpoints received in memory."""
     ctx = get_tp_context()
     expected_shapes = _expected_peft_shapes(registry, ctx.world_size)
     actual_keys = set(tensors)
@@ -64,13 +70,8 @@ def load_peft_adapter(registry: AdapterRegistry, path: str | Path) -> None:
 
 
 @torch.no_grad()
-def export_peft_adapter(
-    registry: AdapterRegistry,
-    path: str | Path,
-    *,
-    base_model_name_or_path: str | None,
-) -> str | None:
-    """Gather the authoritative DP0 TP shards and write a PEFT adapter."""
+def gather_peft_tensors(registry: AdapterRegistry) -> dict[str, torch.Tensor] | None:
+    """Gather canonical CPU tensors on the authoritative rank."""
 
     ctx = get_tp_context()
     if ctx.dp_rank != 0:
@@ -110,12 +111,12 @@ def export_peft_adapter(
                 canonical_B = torch.cat(gathered_B, dim=0)
         state[_key(logical_name, "A")] = canonical_A.float().cpu().contiguous()
         state[_key(logical_name, "B")] = canonical_B.float().cpu().contiguous()
-    if ctx.rank != 0:
-        return None
+    return state if ctx.rank == 0 else None
 
-    output_path = Path(path)
-    output_path.mkdir(parents=True, exist_ok=True)
-    config = {
+
+def peft_config(registry: AdapterRegistry, base_model_name_or_path: str | None) -> dict:
+    """Build the standard metadata shared by file and in-memory exports."""
+    return {
         "base_model_name_or_path": base_model_name_or_path,
         "bias": "none",
         "fan_in_fan_out": False,
@@ -127,6 +128,22 @@ def export_peft_adapter(
         "target_modules": list(registry.config.target_modules),
         "task_type": "CAUSAL_LM",
     }
+
+
+@torch.no_grad()
+def export_peft_adapter(
+    registry: AdapterRegistry,
+    path: str | Path,
+    *,
+    base_model_name_or_path: str | None,
+) -> str | None:
+    """Gather the authoritative DP0 TP shards and write a PEFT adapter."""
+    state = gather_peft_tensors(registry)
+    if state is None:
+        return None
+    output_path = Path(path)
+    output_path.mkdir(parents=True, exist_ok=True)
+    config = peft_config(registry, base_model_name_or_path)
     (output_path / "adapter_config.json").write_text(
         json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

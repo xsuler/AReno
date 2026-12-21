@@ -1,4 +1,4 @@
-"""Fetch one pinned Strands v2 snapshot directly from ModelScope."""
+"""Fetch one pinned WeMM-JEV snapshot directly from ModelScope."""
 
 from __future__ import annotations
 
@@ -16,13 +16,14 @@ def main() -> None:
         os.environ.pop(name, None)
         os.environ.pop(name.lower(), None)
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
-    os.environ.setdefault("MODELSCOPE_DOWNLOAD_PARALLEL_WORKERS", "10")
+    os.environ["MODELSCOPE_ENDPOINT"] = "https://modelscope.cn"
+    os.environ.setdefault("MODELSCOPE_DOWNLOAD_PARALLEL_WORKERS", "8")
     os.environ.setdefault("MODELSCOPE_DOWNLOAD_PART_SIZE_MB", "32")
     from modelscope import snapshot_download
 
-    from areno.experimental.strands import MODEL, REVISION
+    from areno.experimental.wemm import FILES, MODEL, REVISION
 
-    snapshot_download(MODEL, revision=REVISION, local_dir=str(args.output), max_workers=2)
+    snapshot_download(MODEL, revision=REVISION, allow_patterns=FILES, local_dir=str(args.output), max_workers=2)
 
 
 if __name__ == "__main__":
