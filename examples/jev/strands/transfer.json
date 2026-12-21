@@ -1,0 +1,19 @@
+{
+  "state": "I sent a bank transfer yesterday and the recipient says it never arrived.",
+  "questions": {
+    "intent": {
+      "type": "choice",
+      "instructions": "Which banking intent best matches this request?",
+      "criteria": {
+        "beneficiary not allowed": "",
+        "cancel transfer": "",
+        "declined transfer": "",
+        "failed transfer": "",
+        "pending transfer": "",
+        "transfer fee charged": "",
+        "transfer not received by recipient": "",
+        "transfer timing": ""
+      }
+    }
+  }
+}

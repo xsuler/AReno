@@ -87,8 +87,16 @@ class StrandsProtocol:
         return self.tokenizer.encode(text, add_special_tokens=False).ids
 
     def encode(self, state, question: dict, target=None, *, rng: random.Random | None = None) -> TrainSequence:
-        kind = question["type"]
         criteria = question.get("criteria")
+        if "type" not in question:
+            if isinstance(criteria, list):
+                inferred = "score"
+            elif isinstance(criteria, dict) and not criteria.keys() <= _NOUL.keys():
+                inferred = "choice"
+            else:
+                inferred = "noul"
+            question = {**question, "type": inferred}
+        kind = question["type"]
         if kind == "choice" and isinstance(criteria, dict) and 2 <= len(criteria) <= len(self.codes):
             details = criteria
         elif kind == "score" and isinstance(criteria, list) and 2 <= len(criteria) <= 10:
@@ -124,11 +132,23 @@ class StrandsProtocol:
             },
         )
 
+    @staticmethod
+    def questions(request: dict) -> dict:
+        if request.get("images") or request.get("audio") is not None:
+            raise ValueError("Strands JEV only accepts text")
+        questions = request["questions"]
+        if not isinstance(questions, dict) or not questions or not all(isinstance(q, dict) for q in questions.values()):
+            raise ValueError("expected named questions")
+        return questions
+
     def rows(self, record: dict, *, rng: random.Random | None = None) -> list[TrainSequence]:
         request = record["request"]
-        if request.get("images") or request.get("audio") is not None:
-            raise ValueError("Strands JEV training only accepts text")
-        questions, targets = request["questions"], record["targets"]
-        if not targets or not targets.keys() <= questions.keys() or any(v is None for v in targets.values()):
+        questions, targets = self.questions(request), record["targets"]
+        if (
+            not isinstance(targets, dict)
+            or not targets
+            or not targets.keys() <= questions.keys()
+            or any(v is None for v in targets.values())
+        ):
             raise ValueError("each target must name a question and provide an answer")
         return [self.encode(request.get("state", ""), questions[key], value, rng=rng) for key, value in targets.items()]

@@ -113,10 +113,6 @@ class GemmaStream:
         self.rope = {}
 
     @torch.no_grad()
-    def embedding(self) -> torch.Tensor:
-        return self.index.get_tensor(f"{self.config.checkpoint_prefix}.embed_tokens.weight").to(self.device)
-
-    @torch.no_grad()
     def layer(self, i: int) -> Gemma4DecoderLayer:
         cfg = self.config
         # Avoid initializing or allocating a full Gemma model, vision tower or LM head.
@@ -152,8 +148,15 @@ class GemmaStream:
     @torch.no_grad()
     def encode(self, batches, progress=None) -> list[torch.Tensor]:
         """Batches are right-padded (tokens, lengths, state lengths) on the device."""
-        table = self.embedding()
-        states = [F.embedding(ids, table).mul_(math.sqrt(self.config.hidden_size)) for ids, _, _ in batches]
+        table = self.index.get_tensor(f"{self.config.checkpoint_prefix}.embed_tokens.weight")
+        # For small requests copy only the selected rows. The entire embedding
+        # table alone would occupy most of a 4 GB inference device.
+        if sum(ids.numel() for ids, _, _ in batches) > 8192:
+            table = table.to(self.device)
+        states = [
+            F.embedding(ids.to(table.device), table).to(self.device).mul_(math.sqrt(self.config.hidden_size))
+            for ids, _, _ in batches
+        ]
         del table
         masks = [prefix_mask(lens, bounds, ids.size(1)) for ids, lens, bounds in batches]
         for i in range(self.first):
@@ -174,6 +177,9 @@ class DecisionTail(nn.Module):
         self.config = stream.config
         self.decision = decision
         self.layers = nn.ModuleList(stream.layer(i) for i in range(stream.first, self.config.num_hidden_layers))
+        # With just the final full-attention layer there is no standalone V.
+        if self.config.attention_k_eq_v and all(x.self_attn.layer_type == "full_attention" for x in self.layers):
+            lora = replace(lora, target_modules=tuple(name for name in lora.target_modules if name != "v_proj"))
         self.adapters = initialize_lora(self, lora, seed=seed)
         for slot in self.adapters.slots.values():
             slot.float()
@@ -187,6 +193,10 @@ class DecisionTail(nn.Module):
         self.readout = nn.Parameter(weights.float().to(stream.device))
 
     def forward(self, hidden, lengths, boundaries, counts):
+        with torch.autocast(hidden.device.type, dtype=torch.bfloat16, enabled=hidden.dtype == torch.bfloat16):
+            return self._logits(hidden, lengths, boundaries, counts)
+
+    def _logits(self, hidden, lengths, boundaries, counts):
         width = hidden.size(1)
         mask = prefix_mask(lengths, boundaries, width)
         for i, layer in enumerate(self.layers):
@@ -211,13 +221,19 @@ class DecisionTail(nn.Module):
     @torch.no_grad()
     def restore(self, path: Path) -> None:
         lora = LoraConfig(adapter_path=str(path))
-        if lora.scale != self.adapters.config.scale:
-            raise ValueError("incompatible adapter scale")
+        metadata = json.loads((path / "adapter_config.json").read_text(encoding="utf-8"))
+        if metadata.get("layers_to_transform") != [layer.layer_idx for layer in self.layers]:
+            raise ValueError("adapter does not match the selected suffix layers")
+        if lora.scale != self.adapters.config.scale or lora.rank != self.adapters.config.rank:
+            raise ValueError("incompatible adapter scale or rank")
         decision = json.loads((path / "decision_config.json").read_text(encoding="utf-8"))
         if {**decision, "temperature": self.decision["temperature"]} != self.decision:
             raise ValueError("Strands decision protocol mismatch")
         if not 0 < decision["temperature"] < math.inf:
             raise ValueError("invalid adapter temperature")
-        self.decision = decision
+        weights = load_file(path / "readout.safetensors")["weight"]
+        if weights.shape != self.readout.shape or not torch.isfinite(weights).all():
+            raise ValueError("invalid adapter readout")
         load_peft_adapter(self.adapters, path)
-        self.readout.copy_(load_file(path / "readout.safetensors")["weight"])
+        self.readout.copy_(weights)
+        self.decision = decision

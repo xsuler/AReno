@@ -40,16 +40,12 @@ def _schedule(step: int, total: int) -> float:
 
 def _batch(model, rows: list[TrainSequence]):
     device = model.readout.device
-    hidden = pad_sequence([r.features["hidden"] for r in rows], batch_first=True).to(device)
-    target = torch.zeros(len(rows), model.readout.size(0), dtype=torch.float32)
-    counts = []
-    for i, row in enumerate(rows):
-        values = row.features["target"]
-        counts.append(len(values))
-        target[i, : len(values)] = torch.tensor(values)
-    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=hidden.dtype == torch.bfloat16):
-        logits = model(hidden, *layout(rows, device), torch.tensor(counts, device=device))
-    return logits, target.to(device)
+    hidden = pad_sequence([r.features["hidden"] for r in rows], batch_first=True).to(device, non_blocking=True)
+    targets = [row.features["target"] for row in rows]
+    counts = torch.tensor([len(values) for values in targets], device=device)
+    padded = [values + [0.0] * (model.readout.size(0) - len(values)) for values in targets]
+    target = torch.tensor(padded, dtype=torch.float32, device=device)
+    return model(hidden, *layout(rows, device), counts), target
 
 
 class StrandsBackend(Backend):
@@ -106,6 +102,8 @@ class StrandsBackend(Backend):
 
 class StrandsTrainer:
     def __init__(self, config: StrandsConfig, *, instance, dataset, reward_fn, loss_fn):
+        if not isinstance(config, StrandsConfig):
+            raise ValueError("use python -m areno.experimental.strands for the streamed Strands backend")
         if not dataset or reward_fn is not None:
             raise ValueError("expected labeled decision rows and no reward function")
         self.config, self.instance, self.dataset, self.loss_fn = config, instance, dataset, loss_fn

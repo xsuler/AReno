@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import shutil
 import time
 from pathlib import Path
 
@@ -12,6 +14,21 @@ from safetensors.torch import load_file, save_file
 from torch.nn.utils.rnn import pad_sequence
 
 from areno.api.models import TrainSequence
+
+
+def limit_memory(device: torch.device, reserve_gib: float) -> int:
+    """Cap the caching allocator, leaving an extra GiB for CUDA and other libraries."""
+    if not math.isfinite(reserve_gib) or reserve_gib < 0:
+        raise ValueError("invalid VRAM reserve")
+    free, total = torch.cuda.mem_get_info(device)
+    limit = min(
+        int(total * torch.cuda.memory.get_per_process_memory_fraction(device)),
+        free - math.ceil((reserve_gib + 1) * 2**30),
+    )
+    if limit <= 0:
+        raise ValueError("insufficient free GPU memory for requested reserve")
+    torch.cuda.set_per_process_memory_fraction(limit / total, device)
+    return limit
 
 
 def blocks(rows: list[TrainSequence], budget: int):
@@ -72,7 +89,10 @@ def prepare_features(stream, rows, cache_dir: Path, *, window_tokens: int, batch
     files = [_file(cache_dir, signature, group) for group in groups]
     start = time.perf_counter()
     missing = [i for i, path in enumerate(files) if not path.exists()]
-    report({"phase": "cache", "batches": len(groups), "missing": len(missing)})
+    required = sum(len(groups[i]) * len(groups[i][-1].tokens) for i in missing) * stream.config.hidden_size * 2
+    report({"phase": "cache", "batches": len(groups), "missing": len(missing), "missing_bytes": required})
+    if required > shutil.disk_usage(cache_dir).free:
+        raise OSError(f"cache needs at least {required / 2**30:.2f} GiB free at {cache_dir}")
     cursor = 0
     while cursor < len(missing):
         selected, padded = [], 0
@@ -100,7 +120,11 @@ def prepare_features(stream, rows, cache_dir: Path, *, window_tokens: int, batch
 
     for group, path in zip(groups, files, strict=True):
         hidden = load_file(path)["hidden"]
-        if hidden.shape != (len(group), len(group[-1].tokens), stream.config.hidden_size):
+        if hidden.dtype != stream.config.dtype or hidden.shape != (
+            len(group),
+            len(group[-1].tokens),
+            stream.config.hidden_size,
+        ):
             raise ValueError(f"invalid cached hidden states in {path}")
         for row, x in zip(group, hidden, strict=True):
             row.features["hidden"] = x[: len(row.tokens)]

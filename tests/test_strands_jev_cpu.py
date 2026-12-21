@@ -13,9 +13,9 @@ from areno.api import CUDA, get_algorithm, list_algorithms
 from areno.api.models import TrainSequence
 from areno.api.trainer_factory import build_trainer
 from areno.experimental.strands import strands_loss
-from areno.experimental.strands.cache import blocks
+from areno.experimental.strands.cache import blocks, limit_memory, prepare_features
 from areno.experimental.strands.protocol import StrandsProtocol
-from areno.experimental.strands.trainer import StrandsConfig, calibrate, evaluate
+from areno.experimental.strands.trainer import StrandsBackend, StrandsConfig, calibrate, evaluate
 from examples.jev.strands.banking77 import records, split_rows
 
 
@@ -95,6 +95,9 @@ def test_text_rendering_boundaries_and_option_order():
     assert protocol.encode("", {"type": "noul"}, True).features["target"] == [0, 1]
     score = {"type": "score", "criteria": ["low", "mid", "high"]}
     assert protocol.encode({"a": 2}, score, 1).features["target"] == [0, 1, 0]
+    for question in (score, choice, {"type": "noul", "instructions": "Is this urgent?"}):
+        inferred = {k: v for k, v in question.items() if k != "type"}
+        assert protocol.encode("state", inferred).tokens == protocol.encode("state", question).tokens
     for bad in ("unknown", {"red": 1}, {"red": 2.0, "blue": -1}, {"red": float("nan"), "blue": 1}):
         with pytest.raises(ValueError):
             protocol.encode("", choice, bad)
@@ -126,6 +129,85 @@ def test_blocks_respect_padding_and_reject_overflow():
         list(blocks(rows, 4))
 
 
+def test_memory_reserve_respects_existing_limit_and_free_space(monkeypatch):
+    gib = 2**30
+    device = torch.device("cuda", 0)
+    limits = []
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda d: (21 * gib, 24 * gib))
+    monkeypatch.setattr(torch.cuda.memory, "get_per_process_memory_fraction", lambda d: 1.0)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda f, d: limits.append(f))
+    assert limit_memory(device, 6) == 14 * gib
+    monkeypatch.setattr(torch.cuda.memory, "get_per_process_memory_fraction", lambda d: 0.5)
+    assert limit_memory(device, 6) == 12 * gib
+    for reserve in (-1, 20, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            limit_memory(device, reserve)
+    assert limits == [14 / 24, 0.5]
+
+
+def test_feature_cache_reuses_only_matching_prompts_and_prefixes(tmp_path):
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model").write_text("weights")
+    calls = []
+
+    def encode(batches, progress):
+        calls.append(sum(ids.numel() for ids, _, _ in batches))
+        return [ids.bfloat16().unsqueeze(-1) for ids, _, _ in batches]
+
+    stream = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=1, dtype=torch.bfloat16),
+        device="cpu",
+        path=tmp_path,
+        index=SimpleNamespace(weight_map={"key": "model"}),
+        first=2,
+        encode=encode,
+    )
+    rows = [TrainSequence(tokens=[1, 2, 3], features={"state_len": 2}) for _ in range(3)]
+
+    def run():
+        prepare_features(stream, rows, tmp_path / "cache", window_tokens=6, batch_tokens=6, report=lambda d: None)
+
+    run()
+    assert calls == [6, 3]
+    assert rows[0].features["hidden"][:, 0].tolist() == [1, 2, 3]
+    run()
+    assert calls == [6, 3]
+    rows[-1].features["state_len"] = 1
+    run()
+    assert calls == [6, 3, 3]
+    rows[0].tokens[-1] = 4
+    run()
+    assert rows[0].features["hidden"][:, 0].tolist() == [1, 2, 4]
+    stream.first = 1
+    run()
+    assert calls == [6, 3, 3, 6, 6, 3]
+
+
+def test_uneven_microbatches_equal_a_full_gradient(tmp_path):
+    class Classifier(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.readout = torch.nn.Parameter(torch.tensor([[0.2], [-0.2]]))
+
+        def forward(self, hidden, lengths, boundaries, counts):
+            return hidden[:, 0] @ self.readout.T
+
+    rows = [
+        TrainSequence(tokens=[1, 2], features={"state_len": 1, "hidden": torch.tensor([[x], [x]]), "target": y})
+        for x, y in [(0.4, [1, 0]), (-0.9, [0, 1]), (0.8, [0.3, 0.7])]
+    ]
+    grads = []
+    for size in (2, 3):
+        ctx = SimpleNamespace(world_size=1, global_step=0)
+        backend = StrandsBackend(Classifier(), StrandsConfig(tmp_path, batch_size=3, mini_bs=size), 3, "tiny")
+        backend.initialize(ctx)
+        result = backend.train(ctx, rows, strands_loss, size)
+        assert result["lr"] == 1e-4 and result["samples"] == 3
+        grads.append(backend.model.readout.grad)
+        backend.close()
+    torch.testing.assert_close(*grads, rtol=1e-5, atol=1e-6)
+
+
 def test_prefix_attention_last_query_gradients_and_reload(tmp_path):
     pytest.importorskip("triton")
     from safetensors.torch import save_file
@@ -133,6 +215,7 @@ def test_prefix_attention_last_query_gradients_and_reload(tmp_path):
 
     from areno import LoraConfig
     from areno.models.gemma4.strands import DecisionTail, GemmaStream, decoder_step, prefix_mask
+    from examples.jev.strands.predict import score
 
     torch.manual_seed(4)
     cfg = dict(
@@ -199,3 +282,19 @@ def test_prefix_attention_last_query_gradients_and_reload(tmp_path):
     other = DecisionTail(stream, decision, lora, 2)
     other.restore(tmp_path / "adapter")
     torch.testing.assert_close(model(*args), other(*args), atol=0, rtol=0)
+    rows = [
+        TrainSequence(tokens=ids[i, :n].tolist(), features={"names": list(range(255)), "state_len": int(boundaries[i])})
+        for i, n in enumerate(lengths)
+    ]
+    score(stream, rows, decision, tmp_path / "adapter")
+    probabilities = torch.tensor([r.features["probabilities"] for r in rows])
+    torch.testing.assert_close(probabilities, (model(*args) / 1.2).softmax(-1), rtol=1e-5, atol=1e-6)
+    # A single last block has shared K/V and no standalone V adapter.
+    short = GemmaStream(tmp_path, torch.device("cpu"), 64, 1)
+    last_only = DecisionTail(short, decision, lora, 0)
+    assert "v_proj" not in last_only.adapters.config.target_modules
+    with pytest.raises(ValueError, match="suffix layers"):
+        last_only.restore(tmp_path / "adapter")
+    save_file({"weight": torch.zeros(1, 32)}, tmp_path / "adapter" / "readout.safetensors")
+    with pytest.raises(ValueError, match="readout"):
+        other.restore(tmp_path / "adapter")

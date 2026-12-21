@@ -8,6 +8,7 @@ import os
 import random
 import time
 from collections import Counter
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -16,7 +17,7 @@ from areno import LoraConfig, Trainer
 from areno.api import CUDA, get_algorithm
 from areno.api.trainer_factory import build_trainer
 from areno.experimental.strands import MODEL
-from areno.experimental.strands.cache import prepare_features
+from areno.experimental.strands.cache import limit_memory, prepare_features
 from areno.experimental.strands.protocol import StrandsProtocol
 from areno.experimental.strands.trainer import StrandsBackend, StrandsConfig, calibrate, evaluate, predictions
 from areno.models.gemma4.strands import DecisionTail, GemmaStream
@@ -40,18 +41,6 @@ def parse_args():
     parser.add_argument("--batch-tokens", type=int, default=4608, help="Padded tokens per frozen forward")
     parser.add_argument("--reserve-gib", type=float, default=6, help="Leave this much VRAM free, plus 1 GiB for CUDA")
     return parser.parse_args()
-
-
-def limit_memory(device, reserve_gib: float) -> int:
-    """Limit the caching allocator, including its reserved but unused blocks."""
-    free, total = torch.cuda.mem_get_info(device)
-    limit = min(
-        int(total * torch.cuda.memory.get_per_process_memory_fraction(device)), free - int((reserve_gib + 1) * 2**30)
-    )
-    if reserve_gib < 0 or limit <= 0:
-        raise ValueError("invalid reserve or insufficient free GPU memory")
-    torch.cuda.set_per_process_memory_fraction(limit / total, device)
-    return limit
 
 
 def read_data(file: Path, protocol: StrandsProtocol, seed: int):
@@ -131,13 +120,12 @@ def main():
     )
     torch.cuda.empty_cache()
     tail = DecisionTail(stream, protocol.config.copy(), lora, cfg.seed)
-    backend = StrandsBackend(tail, cfg, len(splits["train"]), MODEL)
-    summary["trainable_parameters"] = sum(p.numel() for p in backend.params)
+    summary["trainable_parameters"] = sum(p.numel() for p in tail.parameters() if p.requires_grad)
     sdk = Trainer(
         world_size=1,
         model_path=str(args.ckpt),
         backend_type=CUDA,
-        backend_factory=lambda: backend,
+        backend_factory=partial(StrandsBackend, tail, cfg, len(splits["train"]), MODEL),
         metrics_log_dir=str(cfg.save_path / "tensorboard"),
     )
     loop = build_trainer(
@@ -152,6 +140,10 @@ def main():
         summary["steps"] = loop.fit()
         torch.cuda.synchronize(device)
         summary["train_seconds"] = time.perf_counter() - training
+        summary["mean_step_seconds"] = summary["train_seconds"] / summary["steps"]
+        train_tokens = sum(len(row.tokens) for row in splits["train"]) * cfg.epochs
+        summary["train_tokens_per_second"] = train_tokens / summary["train_seconds"]
+        report({"phase": "trained", "steps": summary["steps"], "mean_step_seconds": summary["mean_step_seconds"]})
         dev = predictions(tail, splits["dev"], cfg.mini_bs)
         temperature = calibrate(*dev)
         tail.decision["temperature"] = temperature
@@ -159,18 +151,20 @@ def main():
         sdk.record_validation_stats(summary["dev"], step=summary["steps"])
         final = cfg.save_path / "final"
         sdk.save_checkpoint(str(final))
-        # Verify a real disk round trip. No frozen layer needs to be re-encoded.
-        restored = DecisionTail(stream, protocol.config.copy(), lora, cfg.seed)
-        restored.restore(final)
-        probe = splits["dev"][: cfg.mini_bs]
-        actual = predictions(restored, probe, cfg.mini_bs)[0]
-        torch.testing.assert_close(actual, dev[0][: len(probe)], rtol=0, atol=0)
-        summary["reload_equal"] = True
-        after = predictions(restored, splits["test"], cfg.mini_bs)
-        summary["adapted_test"] = evaluate(*after, restored.decision["temperature"])
-        summary["uncalibrated_test"] = evaluate(*after, 1.0)
     finally:
         sdk.close()
+    # Never keep a second copy of the suffix in VRAM during reload verification.
+    del loop, sdk, tail
+    torch.cuda.empty_cache()
+    restored = DecisionTail(stream, protocol.config.copy(), lora, cfg.seed)
+    restored.restore(final)
+    probe = splits["dev"][: cfg.mini_bs]
+    actual = predictions(restored, probe, cfg.mini_bs)[0]
+    torch.testing.assert_close(actual, dev[0][: len(probe)], rtol=0, atol=0)
+    summary["reload_equal"] = True
+    after = predictions(restored, splits["test"], cfg.mini_bs)
+    summary["adapted_test"] = evaluate(*after, restored.decision["temperature"])
+    summary["uncalibrated_test"] = evaluate(*after, 1.0)
     summary["elapsed_seconds"] = time.perf_counter() - start
     summary["max_allocated_mib"] = torch.cuda.max_memory_allocated() / 2**20
     summary["max_reserved_mib"] = torch.cuda.max_memory_reserved() / 2**20

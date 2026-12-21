@@ -32,4 +32,19 @@ Pass `--source` to the converter to reuse a local ModelScope Banking77 snapshot.
 - `events.jsonl`, `metrics.jsonl`, TensorBoard and `results.json` cover cache work, optimization and evaluation. The dev split fits the temperature. The test split measures accuracy, negative log likelihood and Brier score before and after training. The runner reloads a fresh tail and checks exact logits on a dev batch before final evaluation.
 - Keep all four files in `final/` together. The PEFT adapter, readout and decision configuration require the original frozen checkpoint for inference. They contain no optimizer state.
 
-Run `python -m pytest -q tests/test_strands_jev_cpu.py` to check registration, loss, masks, token boundaries, data splits, gradients and adapter round trips on a tiny model.
+## Score a request
+
+Use the short transfer model and the supplied [example request](transfer.json). The script returns the highest probability option and the distribution over the supplied candidates for each question. It scans the checkpoint once per invocation. Omit `--adapter` to score with the original weights.
+
+```sh
+python examples/jev/strands/predict.py --ckpt .cache/decider --adapter runs/transfers/final --request examples/jev/strands/transfer.json
+```
+
+## Reproduce the checks
+
+```sh
+python -m pytest -q tests/test_strands_jev_cpu.py
+python examples/jev/strands/predict.py --ckpt .cache/decider --verify
+```
+
+The CPU tests cover registration, loss, masks, token boundaries, data splits, uneven microbatches, cache invalidation, gradients and adapter round trips on a tiny model. The GPU command checks token IDs and state boundaries for all text questions in the checkpoint's golden vectors. It scores text questions of up to 3,072 tokens against the base model, with the [Strands conformance thresholds](https://github.com/strands-labs/strands-decider/blob/main/tests/core_conformance.py) of at least 1,000 questions, 98% top-1 agreement and a mean maximum probability error of at most 0.02.
