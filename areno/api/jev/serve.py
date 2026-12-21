@@ -1,10 +1,12 @@
 """HTTP lifecycle and transport for the model-independent JEV scorer."""
 
 import asyncio
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import partial
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -15,6 +17,18 @@ class DecisionRequest(BaseModel):
     state: str | dict | list
     questions: dict[str, dict]
     model: str | None = None
+
+
+def _sage_scorer(model_path, checkpoint, *, backend_type=None, tp_size=1, world_size=1, **options):
+    from areno.api.models import BackendType
+    from areno.experimental.sage.serve import SageScorer
+
+    if backend_type not in (None, BackendType.CUDA) or tp_size != 1 or world_size != 1 or options:
+        raise ValueError("Sage decisions require single-GPU BF16 CUDA serving")
+    return SageScorer(model_path, checkpoint)
+
+
+_DECISION_FORMATS = {"sage-decision-1.5": _sage_scorer}
 
 
 def create_decision_app(
@@ -33,6 +47,13 @@ def create_decision_app(
 
     model_name = model_name or str(checkpoint)
     factory = scorer_factory or DecisionScorer
+    if scorer_factory is None and not (Path(checkpoint) / "jev_config.json").is_file():
+        metadata = Path(checkpoint) / "decision_config.json"
+        if metadata.is_file():
+            format_id = json.loads(metadata.read_text(encoding="utf-8")).get("format_id")
+            if format_id not in _DECISION_FORMATS:
+                raise ValueError("Unsupported decision checkpoint format")
+            factory = _DECISION_FORMATS[format_id]
 
     @asynccontextmanager
     async def lifespan(app):
