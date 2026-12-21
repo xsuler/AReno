@@ -69,3 +69,23 @@ def test_bounded_graph_shapes():
         assert all(lengths[i] <= width for i in group)
         seen.extend(group)
     assert sorted(seen) == list(range(len(lengths)))
+
+
+def test_systemone_and_legacy_in_one_batch():
+    scorer = serve.SageScorer.__new__(serve.SageScorer)
+    fields = {"a": {}, "b": {}, "c": {"criteria": ["low", "high"]}}
+    rows = [
+        SimpleNamespace(tokens=[5, 6], features=dict(kind=kind, names=names))
+        for kind, names in (("noul", ["false", "true"]), ("choice", ["L", "R"]), ("score", ["0", "1"]))
+    ]
+    scorer.encode = lambda request: (fields, rows)
+    scorer.score = lambda items: [[0.25, 0.75]] * len(items)
+    result = scorer.predict_many([{"id": 1, "input": {"model": "test"}}, {"id": 2, "input": {}}])
+    assert result[1]["model"] == "test"
+    assert result[1]["usage"] == {"input_tokens": 2, "output_tokens": 0}
+    answers = result[1]["answers"]
+    assert answers["a"] == {"type": "noul", "noul": 0.75}
+    assert answers["b"]["choice"] == "R" and answers["b"]["confidence"] == 0.5
+    assert answers["c"]["score"] == 0.75 and answers["c"]["confidence"] == 0.5
+    assert answers["c"]["legend"] == {"0": "low", "1": "high"}
+    assert result[2]["b"]["top_option"] == "R"

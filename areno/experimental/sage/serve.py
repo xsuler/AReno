@@ -6,20 +6,34 @@ from pathlib import Path
 from .batching import MAX_TOKENS
 
 
-def responses(questions, rows, scores):
+def responses(questions, rows, scores, *, systemone=False):
     answers = {}
     for name, row, values in zip(questions, rows, scores, strict=True):
         names = row.features["names"]
         kind = row.features["kind"]
         probs = dict(zip(names, values[: len(names)], strict=True))
         top = max(probs, key=probs.get)
-        answer = {"type": kind, "top_option": top, "probabilities": probs}
+        answer = {"type": kind}
+        if not systemone:
+            answer.update(top_option=top, probabilities=probs)
+        elif kind != "noul":
+            answer["probabilities"] = probs
         if kind == "choice":
             answer["choice"] = top
+            if systemone:
+                n = len(names)
+                answer["confidence"] = max(0.0, min(1.0, (n * probs[top] - 1) / (n - 1)))
         elif kind == "noul":
             answer["noul"] = probs["true"]
         else:
             answer["score"] = sum(i * p for i, p in enumerate(probs.values()))
+            if systemone:
+                levels = questions[name]["criteria"]
+                answer["legend"] = dict(zip(names, levels, strict=True))
+                center = (len(names) - 1) / 2
+                baseline = sum(abs(i - center) for i in range(len(names))) / len(names)
+                distance = sum(abs(i - int(top)) * p for i, p in enumerate(probs.values()))
+                answer["confidence"] = max(0.0, 1 - distance / baseline)
         answers[name] = answer
     return answers
 
@@ -66,7 +80,7 @@ class SageScorer:
             names, rows = self.encode({"state": state, "questions": questions})
         except (KeyError, TypeError, AttributeError, OverflowError) as exc:
             raise ValueError("Invalid decision request") from exc
-        return responses(names, rows, self.score(rows)), len(rows[0].tokens)
+        return responses(names, rows, self.score(rows), systemone=True), len(rows[0].tokens)
 
     def score(self, rows, callback=lambda *_: None):
         import torch
@@ -133,12 +147,20 @@ class SageScorer:
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
                 answers[item["id"]] = {"error": "invalid_request"}
                 continue
-            valid.append((item["id"], questions, rows, len(packed)))
+            model = item["input"].get("model") if isinstance(item["input"], dict) else None
+            valid.append((item["id"], questions, rows, len(packed), model))
             packed.extend(rows)
         if packed:
             scores = self.score(packed)
-            for key, questions, rows, start in valid:
-                answers[key] = responses(questions, rows, scores[start : start + len(rows)])
+            for key, questions, rows, start, model in valid:
+                result = responses(questions, rows, scores[start : start + len(rows)], systemone=bool(model))
+                if model:
+                    result = {
+                        "model": model,
+                        "answers": result,
+                        "usage": {"input_tokens": len(rows[0].tokens), "output_tokens": 0},
+                    }
+                answers[key] = result
         return answers
 
     def evaluate(self, path, callback):
