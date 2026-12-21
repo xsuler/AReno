@@ -26,10 +26,36 @@ The example uses the [MTEB Banking77](https://modelscope.cn/datasets/MTEB/bankin
 - The experimental `sage-jev` algorithm uses the public Trainer SDK. It calibrates on dev and reports paired test metrics on unseen rows. A reload check compares predictions exactly. Reserve 6 GiB for other work via `--reserve-gib 6`. The allocator also allows 1 GiB for CUDA overhead.
 - Pass `on_checkpoint` and a step-based `save_interval` to `run` for hosted training. Periodic and final adapters are serialized in memory. The CLI writes a final export only when a checkpoint sink is absent.
 
+## Timed multi-dataset training
+
+Use an empty output directory name. Model loading, the first dev pass and the final paired evaluation are outside the 30-minute training window. The timer includes feature extraction on each batch, optimizer work and periodic validation. Configure the ModelScope client to reach modelscope.cn directly if the machine uses a proxy.
+
+```sh
+python -m examples.jev.sage.business --root .cache/business --ckpt .cache/sage --output .cache/business.jsonl
+python -m examples.jev.sage.timed --ckpt .cache/sage --dataset .cache/business.jsonl --output runs/business --seconds 1800 --batch-size 64 --lr 0.00001 --reserve-gib 6.25
+```
+
+The builder checks each parquet file against its SHA-256 digest before reading it through MsDataset. Review polarity comes from each dataset's label map. JDReview uses 0 for positive. Each review has two choices. Banking77 uses eight transfer-related intents.
+
+| ModelScope dataset | Train | Dev | Held out |
+| --- | ---: | ---: | ---: |
+| [Waimai](https://modelscope.cn/datasets/C-MTEB/waimai-classification) | 7,867 | 128 | 200 |
+| [JDReview](https://modelscope.cn/datasets/C-MTEB/JDReview-classification) | 2,826 | 128 | 200 |
+| [OnlineShopping](https://modelscope.cn/datasets/C-MTEB/OnlineShopping-classification) | 7,871 | 128 | 200 |
+| [Banking77](https://modelscope.cn/datasets/MTEB/banking77) | 1,069 | 129 | 200 |
+
+The builder reserves all official test inputs first. A shared NFKC, case-folded, whitespace-free key eliminates 820 duplicates across corpora and splits. It selects stratified evaluation subsets using seed 20260920. Check the terms for each dataset before using it in a product.
+
+Training shuffles options and groups similar lengths within random windows. A 100 ms memory monitor interrupts the run if available memory falls below the reserve. Other GPU processes can still consume memory between samples. Validation selects the lowest temperature-calibrated dev negative log likelihood. Only the best adapter stays in memory until selection finishes. The test set is scored once per model after selection.
+
+- `progress.jsonl` contains aggregate metrics and recent ten-batch averages. The sample count includes repeats.
+- `final/` holds the single selected adapter. The runner checks that its reloaded dev logits match exactly.
+- `report.json` compares the original and selected models on identical examples, overall and per dataset. It includes paired fixes and regressions. The aggregate accuracy weights each of the four domains equally.
+
 ## Verification
 
 ```sh
-python -m pytest -q tests/test_sage_jev_cpu.py
+python -m pytest -q tests/test_sage_jev_cpu.py tests/test_sage_business_cpu.py
 python -m examples.jev.sage.validate --ckpt .cache/sage --dataset .cache/transfers.jev.jsonl --output runs/check --batch-size 64 --mini-bs 64 --reserve-gib 6
 ```
 
