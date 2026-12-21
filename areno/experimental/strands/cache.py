@@ -7,6 +7,7 @@ import json
 import math
 import shutil
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -77,9 +78,35 @@ def _file(root, signature, group):
     return root / f"{key.hexdigest()}.safetensors"
 
 
+@dataclass(frozen=True)
+class _HiddenRow:
+    path: Path
+    index: int
+    shape: tuple[int, int, int]
+    dtype: torch.dtype
+
+
+def hidden_rows(rows: list[TrainSequence]) -> list[torch.Tensor]:
+    """Map just the current microbatch. Windows charges private mappings against commit space."""
+    mapped: dict[Path, torch.Tensor] = {}
+    result = []
+    for row in rows:
+        ref = row.features["hidden"]
+        if isinstance(ref, torch.Tensor):
+            result.append(ref)
+            continue
+        if ref.path not in mapped:
+            batch = load_file(ref.path)["hidden"]
+            if batch.dtype != ref.dtype or batch.shape != ref.shape:
+                raise ValueError(f"invalid cached hidden states in {ref.path}")
+            mapped[ref.path] = batch
+        result.append(mapped[ref.path][ref.index, : len(row.tokens)])
+    return result
+
+
 @torch.no_grad()
 def prepare_features(stream, rows, cache_dir: Path, *, window_tokens: int, batch_tokens: int, report):
-    """Stream the prefix once per window. Memory-map completed batches for later epochs."""
+    """Stream the prefix once per window and retain file references for later epochs."""
     if batch_tokens > window_tokens:
         raise ValueError("batch_tokens must not exceed window_tokens")
     cache_dir.mkdir(exist_ok=True, parents=True)
@@ -119,13 +146,7 @@ def prepare_features(stream, rows, cache_dir: Path, *, window_tokens: int, batch
         del tensor, inputs, states
 
     for group, path in zip(groups, files, strict=True):
-        hidden = load_file(path)["hidden"]
-        if hidden.dtype != stream.config.dtype or hidden.shape != (
-            len(group),
-            len(group[-1].tokens),
-            stream.config.hidden_size,
-        ):
-            raise ValueError(f"invalid cached hidden states in {path}")
-        for row, x in zip(group, hidden, strict=True):
-            row.features["hidden"] = x[: len(row.tokens)]
+        shape = (len(group), len(group[-1].tokens), stream.config.hidden_size)
+        for i, row in enumerate(group):
+            row.features["hidden"] = _HiddenRow(path, i, shape, stream.config.dtype)
     return time.perf_counter() - start

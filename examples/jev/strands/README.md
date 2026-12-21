@@ -28,9 +28,22 @@ Pass `--source` to the converter to reuse a local ModelScope Banking77 snapshot.
 - Follow the [public Strands recipe](https://github.com/strands-labs/strands-decider/blob/main/configs/v2/strands-decider-31B-gemma4-v2-2611.yaml) for the answer boundary, prefix-bidirectional attention, 255 code rows, logit softcap, masked cross entropy, shuffled training choices, LoRA rank 64 and alpha 128. Train one epoch with AdamW at 1e-4, zero weight decay, 5% warmup, cosine decay to 10% and gradient clipping at 1.
 - For one 24 GiB GPU, stream the frozen BF16 layers 0–57 across length buckets. Cache their outputs on disk. Update LoRA on layers 58 and 59 plus the readout using FP32 master weights. Only the final answer query needs the last layer's attention output and MLP. All keys and values still participate. The original recipe trains more layers and uses 2,680 rows per update.
 - `--batch-size` controls real questions per optimizer step. `--mini-bs` bounds simultaneous training examples. Incomplete batches retain the correct per-example weight. `--window-tokens` and `--batch-tokens` cap frozen activations and each padded forward. Reduce these for smaller GPUs or longer prompts. The allocator cap subtracts the requested reserve and 1 GiB from initial free memory. Other processes can change free memory while a job runs.
-- Use the same checkpoint, tokenization, layer split and frozen batch layout to reuse cached activations. Keep the cache private like the input data. The training option order is seeded once and fixed across cache reuse and epochs.
-- `events.jsonl`, `metrics.jsonl`, TensorBoard and `results.json` cover cache work, optimization and evaluation. The dev split fits the temperature. The test split measures accuracy, negative log likelihood and Brier score before and after training. The runner reloads a fresh tail and checks exact logits on a dev batch before final evaluation.
+- Use the same checkpoint, tokenization, layer split and frozen batch layout to reuse cached activations. Each microbatch maps only the files it needs. Keep the cache private like the input data. The training option order is seeded once and fixed across cache reuse and epochs. Reusing a cache starts a fresh optimizer run.
+- `events.jsonl`, `metrics.jsonl`, TensorBoard and `results.json` cover cache work, optimization and evaluation. The dev split fits the temperature. The test split measures accuracy, negative log likelihood and Brier score before and after training. The runner reloads a fresh tail and checks exact logits on a dev batch before final evaluation. See `evaluation.json` for paired predictions summarized as metrics, common confusions and test question indices.
 - Keep all four files in `final/` together. The PEFT adapter, readout and decision configuration require the original frozen checkpoint for inference. They contain no optimizer state.
+
+## Single-device measurements
+
+One Windows run on an RTX 5090 Laptop GPU with a 6 GiB reserve used 17,902,336 trainable parameters. Step times below come from optimizer updates in `metrics.jsonl`. The first run also pays for feature extraction. Whole-device memory was sampled every 500 ms.
+
+| Task | Train / dev / test | Batch / microbatch | Updates measured | Median / slowest update | Lowest free memory |
+| --- | --- | --- | --- | --- | --- |
+| Transfer routing | 1,079 / 121 / 318 | 64 / 32 | 17 of 17 | 0.388 / 0.754 s | 15,988 MiB |
+| Banking77 | 8,986 / 1,000 / 3,076 | 64 / 16 | 102 of 141 | 1.730 / 2.463 s | 7,797 MiB |
+
+The transfer run used a 524,288-token window. Feature extraction took 214.88 s and the complete run took 233.68 s, or 13.75 s per update including setup and evaluation with local weights. Reloaded logits matched exactly. Test accuracy rose from 86.79% to 87.11% (one more correct answer), while negative log likelihood worsened from 0.4291 to 0.4471 and Brier score from 0.2116 to 0.2212.
+
+The full 77-intent corpus contained 7,311,272 input tokens. Building its 1,648 cached batches took about 113 minutes. The initial process exited during the transition to training. After bounding file mappings to each microbatch, the next run reused all cached batches and completed the base evaluation and 102 updates before a requested stop. The full task has no final adapted score from this measurement.
 
 ## Score a request
 

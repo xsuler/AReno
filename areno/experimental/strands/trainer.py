@@ -13,7 +13,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from areno.api.backend.base import Backend, BackendCapabilities
 from areno.api.models import TrainSequence
-from areno.experimental.strands.cache import layout
+from areno.experimental.strands.cache import hidden_rows, layout
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,7 @@ def _schedule(step: int, total: int) -> float:
 
 def _batch(model, rows: list[TrainSequence]):
     device = model.readout.device
-    hidden = pad_sequence([r.features["hidden"] for r in rows], batch_first=True).to(device, non_blocking=True)
+    hidden = pad_sequence(hidden_rows(rows), batch_first=True).to(device, non_blocking=True)
     targets = [row.features["target"] for row in rows]
     counts = torch.tensor([len(values) for values in targets], device=device)
     padded = [values + [0.0] * (model.readout.size(0) - len(values)) for values in targets]

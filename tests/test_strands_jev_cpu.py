@@ -13,7 +13,7 @@ from areno.api import CUDA, get_algorithm, list_algorithms
 from areno.api.models import TrainSequence
 from areno.api.trainer_factory import build_trainer
 from areno.experimental.strands import strands_loss
-from areno.experimental.strands.cache import blocks, limit_memory, prepare_features
+from areno.experimental.strands.cache import blocks, hidden_rows, limit_memory, prepare_features
 from areno.experimental.strands.evaluation import decision_report
 from areno.experimental.strands.protocol import StrandsProtocol
 from areno.experimental.strands.trainer import StrandsBackend, StrandsConfig, calibrate, evaluate
@@ -167,7 +167,17 @@ def test_memory_reserve_respects_existing_limit_and_free_space(monkeypatch):
     assert limits == [14 / 24, 0.5]
 
 
-def test_feature_cache_reuses_only_matching_prompts_and_prefixes(tmp_path):
+def test_feature_cache_reuses_only_matching_prompts_and_prefixes(tmp_path, monkeypatch):
+    from areno.experimental.strands import cache
+
+    loaded = []
+    original = cache.load_file
+
+    def observe(path):
+        loaded.append(path)
+        return original(path)
+
+    monkeypatch.setattr(cache, "load_file", observe)
     (tmp_path / "config.json").write_text("{}")
     (tmp_path / "model").write_text("weights")
     calls = []
@@ -191,7 +201,9 @@ def test_feature_cache_reuses_only_matching_prompts_and_prefixes(tmp_path):
 
     run()
     assert calls == [6, 3]
-    assert rows[0].features["hidden"][:, 0].tolist() == [1, 2, 3]
+    assert not loaded
+    assert hidden_rows(rows[:2])[0][:, 0].tolist() == [1, 2, 3]
+    assert len(loaded) == 1
     run()
     assert calls == [6, 3]
     rows[-1].features["state_len"] = 1
@@ -199,10 +211,13 @@ def test_feature_cache_reuses_only_matching_prompts_and_prefixes(tmp_path):
     assert calls == [6, 3, 3]
     rows[0].tokens[-1] = 4
     run()
-    assert rows[0].features["hidden"][:, 0].tolist() == [1, 2, 4]
+    assert hidden_rows(rows)[0][:, 0].tolist() == [1, 2, 4]
     stream.first = 1
     run()
     assert calls == [6, 3, 3, 6, 6, 3]
+    monkeypatch.setattr(cache, "load_file", lambda path: {"hidden": torch.zeros(2, 3, 1)})
+    with pytest.raises(ValueError, match="invalid cached"):
+        hidden_rows(rows[:1])
 
 
 def test_uneven_microbatches_equal_a_full_gradient(tmp_path):
