@@ -1,0 +1,35 @@
+# Strands Decider 31B on one GPU
+
+Continue the text decision model from [ModelScope](https://www.modelscope.cn/models/StrandsAgents/strands-decider-31B-gemma4-v2-2611) on [Banking77](https://www.modelscope.cn/datasets/MTEB/banking77). The experimental `strands-jev` algorithm uses the AReno Trainer SDK, native Gemma 4 checkpoint layout, rotary embeddings and LoRA slots. Run it through the module below. The general `areno train --algo jev` command uses a different candidate-scoring protocol.
+
+## Run
+
+Use an editable AReno checkout with a BF16 CUDA GPU and a fast local SSD. The tested Windows environment uses PyTorch 2.11.0+cu128, Transformers 5.20.1, ModelScope 1.40.2, datasets 5.0.1 and triton-windows 3.6.0. With dependencies installed, `ARENO_BUILD_EXT=0` allows a metadata-only editable install. This path uses PyTorch SDPA and linear operations and starts no distributed workers. The native CUDA engine still requires Linux.
+
+The download command bypasses proxies in its own process and pins the model revision. The dataset converter uses ModelScope snapshot_download and MsDataset. Both accept local working directories. Allow roughly 63 GB for the checkpoint and 80 GB for the full corpus feature cache.
+
+```sh
+python examples/jev/strands/download.py --output .cache/decider
+python examples/jev/strands/banking77.py --output .cache/banking77.jev.jsonl
+python -m areno.experimental.strands --ckpt .cache/decider --dataset .cache/banking77.jev.jsonl --output runs/banking77 --cache-dir .cache/bank-hidden --batch-size 64 --mini-bs 16 --reserve-gib 6
+```
+
+For a shorter, eight-intent transfer routing task, use the same checkpoint.
+
+```sh
+python examples/jev/strands/banking77.py --scope transfers --output .cache/transfer.jev.jsonl
+python -m areno.experimental.strands --ckpt .cache/decider --dataset .cache/transfer.jev.jsonl --output runs/transfers --cache-dir .cache/transfer-hidden --batch-size 64 --mini-bs 32 --batch-tokens 4096 --reserve-gib 6
+```
+
+Pass `--source` to the converter to reuse a local ModelScope Banking77 snapshot. Each JSONL line contains a JEV `request`, per-question `targets` and a `split` of `train`, `dev` or `test`. The converter removes normalized text overlaps from training, stratifies dev by intent and keeps the source test split. All examples in each task have the same candidate set. The text encoder accepts choice, noul and score questions with hard labels or normalized distributions. It rejects overlong prompts and media.
+
+## Method and limits
+
+- Follow the [public Strands recipe](https://github.com/strands-labs/strands-decider/blob/main/configs/v2/strands-decider-31B-gemma4-v2-2611.yaml) for the answer boundary, prefix-bidirectional attention, 255 code rows, logit softcap, masked cross entropy, shuffled training choices, LoRA rank 64 and alpha 128. Train one epoch with AdamW at 1e-4, zero weight decay, 5% warmup, cosine decay to 10% and gradient clipping at 1.
+- For one 24 GiB GPU, stream the frozen BF16 layers 0–57 across length buckets. Cache their outputs on disk. Update LoRA on layers 58 and 59 plus the readout using FP32 master weights. Only the final answer query needs the last layer's attention output and MLP. All keys and values still participate. The original recipe trains more layers and uses 2,680 rows per update.
+- `--batch-size` controls real questions per optimizer step. `--mini-bs` bounds simultaneous training examples. Incomplete batches retain the correct per-example weight. `--window-tokens` and `--batch-tokens` cap frozen activations and each padded forward. Reduce these for smaller GPUs or longer prompts. The allocator cap subtracts the requested reserve and 1 GiB from initial free memory. Other processes can change free memory while a job runs.
+- Use the same checkpoint, tokenization, layer split and frozen batch layout to reuse cached activations. Keep the cache private like the input data. The training option order is seeded once and fixed across cache reuse and epochs.
+- `events.jsonl`, `metrics.jsonl`, TensorBoard and `results.json` cover cache work, optimization and evaluation. The dev split fits the temperature. The test split measures accuracy, negative log likelihood and Brier score before and after training. The runner reloads a fresh tail and checks exact logits on a dev batch before final evaluation.
+- Keep all four files in `final/` together. The PEFT adapter, readout and decision configuration require the original frozen checkpoint for inference. They contain no optimizer state.
+
+Run `python -m pytest -q tests/test_strands_jev_cpu.py` to check registration, loss, masks, token boundaries, data splits, gradients and adapter round trips on a tiny model.

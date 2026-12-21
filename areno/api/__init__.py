@@ -17,7 +17,6 @@ from areno.api.models import BackendType
 CUDA = BackendType.CUDA
 MLX = BackendType.MLX
 NPU = BackendType.NPU
-DefaultBackend = default_backend_type()
 
 _LAZY_EXPORTS = {
     "JevCudaConfig": ("areno.api.jev", "JevCudaConfig"),
@@ -68,6 +67,9 @@ _LAZY_EXPORTS = {
 
 
 def __getattr__(name: str) -> Any:
+    # Explicit in-process backends and data tools do not need a platform default.
+    if name == "DefaultBackend":
+        return default_backend_type()
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

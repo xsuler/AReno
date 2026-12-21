@@ -123,6 +123,8 @@ areno train \
   --save-path outputs/qwen3-jev
 ```
 
+For a Strands Decider v2 checkpoint, see the [31B single-GPU JEV training example](examples/jev/strands/README.md).
+
 ### Python SDK
 
 AReno provides core API abstractions for LLM post-training, with AReno SDK, RL loop is a short cycle of `Trainer` calls. Each step below maps a concept to the SDK call that performs it:

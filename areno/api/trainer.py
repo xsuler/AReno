@@ -53,16 +53,21 @@ class Trainer:
         custom_config: BackendConfig | None = None,
         metrics_log_dir: str | None = None,
         score_micro_bs: int = 8,
+        *,
+        backend_factory: Callable[[], Backend] | None = None,
     ) -> None:
         """Create a trainer without starting backend workers.
 
         Call `init()` before rollout or training. `world_size` is the total
-        number of devices/workers visible to the selected backend.
+        number of devices/workers visible to the selected backend. An explicit
+        factory builds an instance-local backend without replacing a registered
+        backend for other trainers in the process.
         """
 
         self._tokenizer = None
         self._processor = None
         self._backend: Backend | None = None
+        self._backend_factory = backend_factory
         # Resolve backend type from the explicit value or default to Areno.
         self._backend_type = resolve_backend_type(backend_type, custom_config)
         self._model_path = model_path
@@ -95,7 +100,7 @@ class Trainer:
         self._ctx = Context(
             self._world_size, real_path, self._tokenizer, self._custom_config, eos_token_ids(real_path, self._tokenizer)
         )
-        backend_cls = get_backend_cls(self._backend_type)
+        backend_cls = self._backend_factory or get_backend_cls(self._backend_type)
         if backend_cls is None:
             raise ValueError(f"unsupported backend type: {self._backend_type}")
         self._backend = backend_cls()

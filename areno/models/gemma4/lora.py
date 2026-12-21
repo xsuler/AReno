@@ -13,7 +13,8 @@ def initialize_gemma4_lora(model, requested, config, seed, runtime_state, slots)
     root = "language_model." if model.config.checkpoint_prefix == "model.language_model" else ""
     matched = set()
     for index, layer in enumerate(model.layers):
-        prefix = f"{root}layers.{index}"
+        # A streamed training suffix keeps the original checkpoint layer IDs.
+        prefix = f"{root}layers.{getattr(layer, 'layer_idx', index)}"
         attention = layer.self_attn
         qkv = attention.qkv_proj
         shared = attention.attention_k_eq_v and attention.layer_type == "full_attention"
