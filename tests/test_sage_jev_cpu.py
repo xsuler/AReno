@@ -92,13 +92,17 @@ def test_hosted_run_snapshots_skip_duplicate_last_step_and_disk(tmp_path, monkey
 
     rows = [TrainSequence(tokens=[1], features={"names": ["a", "b"]}) for _ in range(4)]
     data = {"train": rows, "dev": rows[:1], "test": rows[:2]}
-    protocol = SimpleNamespace(config={"temperature": 1.0})
+    protocol = SimpleNamespace(config={"temperature": 1.0}, tokenizer=None)
     monkeypatch.setattr(runner, "SageProtocol", lambda *args: protocol)
     monkeypatch.setattr(runner, "read_data", lambda *args: data)
     monkeypatch.setattr(
         runner, "SageBackbone", lambda *args: SimpleNamespace(config=SimpleNamespace(num_hidden_layers=32))
     )
-    monkeypatch.setattr(runner, "prepare_features", lambda *args, **kwargs: 0.0)
+    monkeypatch.setattr(runner, "load_backbone", lambda *args: 0.0)
+    features = SimpleNamespace(
+        seconds=0.0, tokens=4, ensure=lambda batch, stop: not (stop and stop()), close=lambda: None
+    )
+    monkeypatch.setattr(runner, "FeatureStream", lambda *args, **kwargs: features)
     monkeypatch.setattr(runner, "limit_memory", lambda *args: 1)
     monkeypatch.setattr(runner.torch, "set_num_threads", lambda n: None)
     monkeypatch.setattr(runner.torch, "manual_seed", lambda seed: None)
@@ -148,6 +152,17 @@ def test_hosted_run_snapshots_skip_duplicate_last_step_and_disk(tmp_path, monkey
     assert versions == [(2, {"test": b"bytes"})] and final == {"test": b"bytes"}
     assert summary["steps"] == 4 and summary["reload_equal"] and summary["mean_step_seconds"] == 0.25
     assert report["adapted"]["samples"] == 2
+    completed = []
+    for requested in (0, 3, 4):
+        completed.clear()
+        summary, report, final = runner.run(
+            args,
+            on_event=lambda event: completed.append(event["step"]) if "step" in event else None,
+            should_stop=lambda: len(completed) >= requested,
+            on_checkpoint=lambda *args: pytest.fail("interval disabled"),
+        )
+        assert summary["steps"] == requested and summary["stopped"] and report is None
+        assert final == ({"test": b"bytes"} if requested else None)
     assert not (tmp_path / "final").exists() and not list(tmp_path.rglob("*.safetensors"))
 
 
@@ -170,6 +185,13 @@ def test_explicit_sdk_backend(monkeypatch):
     assert sdk.train([], sage_loss)["index"] == 0
     sdk.close()
     assert events == [1, "closed"]
+    monkeypatch.setattr("areno.api.trainer.load_tokenizer", lambda path: pytest.fail("duplicate tokenizer"))
+    monkeypatch.setattr("areno.api.trainer.load_processor", lambda path: pytest.fail("unexpected processor"))
+    inputs = BackendRuntimeComponents(tokenizer=object())
+    sdk = Trainer(1, "unused", backend_type=CUDA, backend_factory=lambda: backend, input_components=inputs)
+    sdk.init()
+    assert sdk.get_tokenizer() is inputs.tokenizer and sdk.get_processor() is None
+    sdk.close()
 
 
 def test_loss_masks_padding_and_handles_soft_labels():
@@ -311,6 +333,29 @@ def test_feature_cache_scores_shared_prompts_once_and_preserves_partial_labels(m
     assert calls == [[2, 3, 4]]
     assert [r.features["hidden"].item() for r in rows] == [4, 8, 9, 6]
     assert events[-1]["done"] == len(rows)
+
+
+def test_feature_stream_reuses_markers_and_checks_stop_between_forwards(monkeypatch):
+    from areno.experimental.sage import cache
+
+    rows = [
+        TrainSequence(tokens=[n] * 5, features={"field": field, "positions": [1, 3]})
+        for n, field in ((1, 0), (2, 0), (1, 1), (3, 0))
+    ]
+    calls = []
+
+    def encode(stream, batch):
+        calls.append(batch[0].tokens[0])
+        return torch.tensor([[[calls[-1]], [calls[-1] + 5]]])
+
+    monkeypatch.setattr(cache, "_encode", encode)
+    cache_stream = cache.FeatureStream(None, rows, batch_tokens=5, report=lambda event: None)
+    assert cache_stream.ensure([rows[2]]) and calls == [1]
+    assert rows[0].features["hidden"].item() == 1 and rows[2].features["hidden"].item() == 6
+    assert not cache_stream.ensure(rows, lambda: len(calls) == 2)
+    assert "hidden" not in rows[-1].features
+    assert cache_stream.ensure(rows) and calls == [1, 2, 3]
+    assert not cache_stream.groups and not cache_stream.prompts
 
 
 def test_long_prompt_does_not_inflate_short_batches(monkeypatch):

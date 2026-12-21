@@ -10,6 +10,7 @@ import random
 import time
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
@@ -17,9 +18,10 @@ import torch
 
 from areno import LoraConfig, Trainer
 from areno.api import CUDA, get_algorithm
+from areno.api.backend.base import BackendRuntimeComponents
 from areno.api.trainer_factory import build_trainer
 from areno.experimental.sage import MODEL
-from areno.experimental.sage.cache import limit_memory, prepare_features
+from areno.experimental.sage.cache import FeatureStream, limit_memory, load_backbone
 from areno.experimental.sage.evaluation import decision_report
 from areno.experimental.sage.protocol import SageProtocol
 from areno.experimental.sage.trainer import SageBackend, SageConfig, calibrate, evaluate, predictions
@@ -67,7 +69,8 @@ def run(
     on_event: Callable[[dict], None] | None = None,
     on_checkpoint: Callable[[int, dict[str, bytes]], None] | None = None,
     save_interval: int = 0,
-) -> tuple[dict, dict, dict[str, bytes] | None]:
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[dict, dict | None, dict[str, bytes] | None]:
     """A checkpoint sink keeps both periodic and final model weights off disk."""
     if save_interval < 0 or (save_interval and on_checkpoint is None):
         raise ValueError("a positive interval requires a checkpoint sink")
@@ -93,9 +96,12 @@ def run(
             on_event(data)
 
     protocol = SageProtocol(args.ckpt, args.max_length)
-    splits = read_data(args.dataset, protocol, cfg.seed)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sage-input") as pool:
+        inputs = pool.submit(read_data, args.dataset, protocol, cfg.seed)
+        stream = SageBackbone(args.ckpt, device, args.max_length)
+        load_seconds = load_backbone(stream, report)
+        splits = inputs.result()
     rows = [row for group in splits.values() for row in group]
-    stream = SageBackbone(args.ckpt, device, args.max_length)
     lora = LoraConfig(rank=args.rank, alpha=2 * args.rank, target_modules=TARGETS)
     summary = {
         "gpu": torch.cuda.get_device_name(device),
@@ -121,19 +127,22 @@ def run(
         "batch_tokens": args.batch_tokens,
     }
     report({"phase": "init", "pid": os.getpid(), **summary})
-    summary["feature_seconds"] = prepare_features(
+    features = FeatureStream(
         stream,
         rows,
         batch_tokens=args.batch_tokens,
         report=report,
     )
-    torch.cuda.empty_cache()
+    summary["load_seconds"] = load_seconds
+    summary["prompt_tokens"] = features.tokens
+    # The frozen forward stops before the first trainable projection of the last layer.
     tail = DecisionTail(stream, protocol.config.copy(), lora, cfg.seed)
     summary["trainable_parameters"] = sum(p.numel() for p in tail.parameters() if p.requires_grad)
     sdk = Trainer(
         world_size=1,
         model_path=str(args.ckpt),
         backend_type=CUDA,
+        input_components=BackendRuntimeComponents(tokenizer=protocol.tokenizer),
         backend_factory=partial(SageBackend, tail, cfg, len(splits["train"]), MODEL),
         metrics_log_dir=str(cfg.save_path / "tensorboard"),
     )
@@ -146,6 +155,9 @@ def run(
     def step_complete(event: dict) -> None:
         nonlocal update_seconds
         update_seconds += event["step_train_time_s"]
+        event["feature_seconds"] = features.seconds
+        if event["step"] == 1:
+            summary["first_step_seconds"] = time.perf_counter() - start
         if on_event is not None:
             on_event(event)
         step = event["step"]
@@ -155,14 +167,21 @@ def run(
 
     try:
         sdk.init()
-        before = predictions(tail, splits["test"], cfg.mini_bs)
-        summary["base_test"] = evaluate(*before, protocol.config["temperature"])
-        report({"phase": "before", **summary["base_test"]})
         training = time.perf_counter()
-        summary["steps"] = loop.fit(on_step=step_complete)
+        summary["steps"] = loop.fit(
+            on_step=step_complete, prepare_batch=lambda batch: features.ensure(batch, should_stop)
+        )
         torch.cuda.synchronize(device)
         summary["train_seconds"] = time.perf_counter() - training
-        summary["mean_step_seconds"] = update_seconds / summary["steps"]
+        summary["mean_step_seconds"] = update_seconds / max(1, summary["steps"])
+        if summary["steps"] == total_steps:
+            report({"phase": "validating", "steps": summary["steps"]})
+        if summary["steps"] != total_steps or not features.ensure(splits["dev"] + splits["test"], should_stop):
+            summary.update(stopped=True, feature_seconds=features.seconds)
+            if summary["steps"] and on_checkpoint is None:
+                sdk.save_checkpoint(str(cfg.save_path / "final"))
+            return summary, None, tail.snapshot(MODEL) if summary["steps"] and on_checkpoint else None
+        summary["feature_seconds"] = features.seconds
         train_tokens = sum(len(row.tokens) for row in splits["train"]) * cfg.epochs
         summary["train_tokens_per_second"] = train_tokens / summary["train_seconds"]
         report({"phase": "trained", "steps": summary["steps"], "mean_step_seconds": summary["mean_step_seconds"]})
@@ -177,12 +196,17 @@ def run(
         else:
             final = tail.snapshot(MODEL)
     finally:
+        features.close()
         sdk.close()
     # Never keep a second copy of the suffix in VRAM during reload verification.
     del loop, sdk
     tail = None
     torch.cuda.empty_cache()
     restored = DecisionTail(stream, protocol.config.copy(), lora, cfg.seed)
+    # Use the pristine reloaded tail for the baseline before applying the trained snapshot.
+    before = predictions(restored, splits["test"], cfg.mini_bs)
+    summary["base_test"] = evaluate(*before, protocol.config["temperature"])
+    report({"phase": "before", **summary["base_test"]})
     restored.restore(final)
     probe = splits["dev"][: cfg.mini_bs]
     actual = predictions(restored, probe, cfg.mini_bs)[0]

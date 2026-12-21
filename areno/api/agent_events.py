@@ -38,14 +38,19 @@ class AgentEvents:
         while not self.stop.wait(2):
             values = {}
             if psutil is not None:
-                host, swap = psutil.virtual_memory(), psutil.swap_memory()
+                host = psutil.virtual_memory()
                 values.update(
                     host_used=host.total - host.available,
                     host_total=host.total,
                     host_available=host.available,
-                    swap_used=swap.used,
-                    swap_total=swap.total,
                 )
+                try:
+                    swap = psutil.swap_memory()
+                except (OSError, RuntimeError):
+                    # Windows performance counters can be unavailable to a restricted process.
+                    pass
+                else:
+                    values.update(swap_used=swap.used, swap_total=swap.total)
             torch = sys.modules.get("torch")
             if torch is not None and torch.cuda.is_initialized():
                 values.update(

@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from areno.api.agentic import LossMaskPolicy, RolloutSession
-from areno.api.backend.base import Backend, get_backend_cls
+from areno.api.backend.base import Backend, BackendRuntimeComponents, get_backend_cls
 from areno.api.config import BackendConfig, coerce_backend_config, resolve_backend_type
 from areno.api.context import Context
 from areno.api.data import PromptBatch, PromptItem
@@ -55,19 +55,22 @@ class Trainer:
         score_micro_bs: int = 8,
         *,
         backend_factory: Callable[[], Backend] | None = None,
+        input_components: BackendRuntimeComponents | None = None,
     ) -> None:
         """Create a trainer without starting backend workers.
 
         Call `init()` before rollout or training. `world_size` is the total
         number of devices/workers visible to the selected backend. An explicit
         factory builds an instance-local backend without replacing a registered
-        backend for other trainers in the process.
+        backend for other trainers in the process. A prepared tokenizer and
+        processor can be supplied together to skip automatic input loading.
         """
 
         self._tokenizer = None
         self._processor = None
         self._backend: Backend | None = None
         self._backend_factory = backend_factory
+        self._input_components = input_components
         # Resolve backend type from the explicit value or default to Areno.
         self._backend_type = resolve_backend_type(backend_type, custom_config)
         self._model_path = model_path
@@ -95,8 +98,12 @@ class Trainer:
         """Load tokenizer, create backend context, and initialize workers."""
 
         real_path = self._model_path
-        self._tokenizer = load_tokenizer(real_path)
-        self._processor = load_processor(real_path)
+        if self._input_components is None:
+            self._tokenizer = load_tokenizer(real_path)
+            self._processor = load_processor(real_path)
+        else:
+            self._tokenizer = self._input_components.tokenizer
+            self._processor = self._input_components.processor
         self._ctx = Context(
             self._world_size, real_path, self._tokenizer, self._custom_config, eos_token_ids(real_path, self._tokenizer)
         )

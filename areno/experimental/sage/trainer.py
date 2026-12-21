@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,7 +49,7 @@ def _batch(model, rows: list[TrainSequence]):
 
 
 class SageBackend(Backend):
-    """Keep frozen feature extraction outside the optimizer's lifetime."""
+    """Update only the decision tail; the shared feature prefix stays frozen."""
 
     def __init__(self, model, config: SageConfig, train_size: int, base_ref: str):
         self.model, self.config, self.base_ref = model, config, base_ref
@@ -107,7 +108,7 @@ class SageTrainer:
             raise ValueError("expected labeled decision rows and no reward function")
         self.config, self.instance, self.dataset, self.loss_fn = config, instance, dataset, loss_fn
 
-    def fit(self, *, on_step: Callable[[dict], None] | None = None):
+    def fit(self, *, on_step: Callable[[dict], None] | None = None, prepare_batch=None):
         cfg = self.config
         rng = random.Random(cfg.seed)
         rows = list(self.dataset)
@@ -118,7 +119,11 @@ class SageTrainer:
                 rng.shuffle(rows)
                 for i in range(0, len(rows), cfg.batch_size):
                     batch = sorted(rows[i : i + cfg.batch_size], key=lambda row: len(row.tokens))
+                    start = time.perf_counter()
+                    if prepare_batch is not None and not prepare_batch(batch):
+                        return step
                     result = self.instance.train(batch, self.loss_fn, mini_bs=cfg.mini_bs)
+                    result["batch_seconds"] = time.perf_counter() - start
                     step += 1
                     result.update(step=step, epoch=epoch, tokens=sum(len(row.tokens) for row in batch))
                     handle.write(json.dumps(result, allow_nan=False) + "\n")

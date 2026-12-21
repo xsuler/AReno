@@ -60,6 +60,8 @@ def choose_budget(stream, rows, maximum: int, *, encode=_encode) -> int:
     if maximum < width:
         raise ValueError("one prompt exceeds the feature token budget")
     high = min(len(rows), maximum // width)
+    if high == 1:
+        return width
     sizes = sorted({min(high, max(1, n // width)) for n in (512, 1024, 2048, 4096, maximum)})
     results = {}
     for n in sizes:
@@ -81,15 +83,8 @@ def choose_budget(stream, rows, maximum: int, *, encode=_encode) -> int:
     return max(n for n, rate in results.items() if rate >= speed * 0.97) * width
 
 
-@torch.no_grad()
-def prepare_features(stream, rows: list[TrainSequence], *, batch_tokens: int, report) -> float:
+def load_backbone(stream, report):
     start = time.perf_counter()
-    # Every field of a request has the same complete prompt. Run it once and
-    # distribute the marker states by field index, including partial labels.
-    prompts: dict[tuple[int, ...], list[TrainSequence]] = {}
-    for row in rows:
-        prompts.setdefault(tuple(row.tokens), []).append(row)
-    ordered = sorted((fields[0] for fields in prompts.values()), key=lambda r: len(r.tokens))
     depth = stream.config.num_hidden_layers
 
     def loaded(layer):
@@ -97,46 +92,89 @@ def prepare_features(stream, rows: list[TrainSequence], *, batch_tokens: int, re
             report({"phase": "load", "layer": layer, "layers": depth})
 
     stream.load(loaded)
-    # A single long prompt must not increase the padded batch size for short prompts.
-    cutoff = min(batch_tokens, 4096)
-    regular = [r for r in ordered if len(r.tokens) <= cutoff]
-    long_rows = ordered[len(regular) :]
-    if len(ordered[-1].tokens) > batch_tokens:
-        raise ValueError("feature token budget is smaller than the longest prompt")
-    budget = choose_budget(stream, regular, cutoff) if regular else cutoff
-    report({"phase": "cache", "batch_tokens": budget, "rows": len(rows), "prompts": len(ordered)})
-    # Sorting by length limits wasted padding. Splitting after OOM also covers
-    # attention workspaces whose size varies nonlinearly with row count.
-    done = 0
-    pending = [[r] for r in reversed(long_rows)] + list(blocks(regular, budget))[::-1]
-    while pending:
-        group = pending.pop()
-        try:
-            features = _encode(stream, group)
-        except torch.cuda.OutOfMemoryError:
-            if len(group) == 1:
-                raise
-            half = len(group) // 2
-            pending.extend((group[half:], group[:half]))
-            continue
-        if not torch.isfinite(features).all():
-            raise FloatingPointError("non-finite frozen Sage features")
-        for row, values in zip(group, features, strict=True):
-            fields = prompts.pop(tuple(row.tokens))
-            for question in fields:
-                question.features["hidden"] = values[question.features["field"]]
-            done += len(fields)
-        if not pending or len(pending) % 10 == 0:
-            report(
-                {
-                    "phase": "encode",
-                    "done": done,
-                    "rows": len(rows),
-                    "batch_tokens": budget,
-                    "seconds": time.perf_counter() - start,
-                }
-            )
-    # The optimizer only needs the last layer, which is reloaded in BF16.
-    stream.layers.clear()
-    del stream.table
     return time.perf_counter() - start
+
+
+class FeatureStream:
+    """Resolve shuffled batches on demand, computing each frozen prompt at most once."""
+
+    def __init__(self, stream, rows, *, batch_tokens, report):
+        self.stream, self.report = stream, report
+        self.done, self.total = 0, len(rows)
+        start = time.perf_counter()
+        self.prompts = {}
+        for row in rows:
+            self.prompts.setdefault(tuple(row.tokens), []).append(row)
+        ordered = sorted((fields[0] for fields in self.prompts.values()), key=lambda r: len(r.tokens))
+        if len(ordered[-1].tokens) > batch_tokens:
+            raise ValueError("feature token budget is smaller than the longest prompt")
+        self.tokens = sum(len(row.tokens) for row in ordered)
+        self.seconds = time.perf_counter() - start
+        cutoff = min(batch_tokens, 4096)
+        regular = [r for r in ordered if len(r.tokens) <= cutoff]
+        # No dummy forwards when the longest prompt already fills a block.
+        self.budget = choose_budget(stream, regular, cutoff) if regular else cutoff
+        self.groups = {}
+        for group in blocks(regular, self.budget):
+            for row in group:
+                self.groups[tuple(row.tokens)] = group
+        for row in ordered[len(regular) :]:
+            self.groups[tuple(row.tokens)] = [row]
+        report({"phase": "cache", "batch_tokens": self.budget, "rows": len(rows), "prompts": len(ordered)})
+
+    @torch.no_grad()
+    def ensure(self, rows, stop=None):
+        for row in rows:
+            if stop and stop():
+                return False
+            if "hidden" in row.features:
+                continue
+            pending = [self.groups[tuple(row.tokens)]]
+            while pending:
+                if stop and stop():
+                    return False
+                group = pending.pop()
+                start = time.perf_counter()
+                try:
+                    features = _encode(self.stream, group)
+                except torch.cuda.OutOfMemoryError:
+                    if len(group) == 1:
+                        raise
+                    half = len(group) // 2
+                    pending.extend((group[half:], group[:half]))
+                    continue
+                if not torch.isfinite(features).all():
+                    raise FloatingPointError("non-finite frozen Sage features")
+                for prompt, values in zip(group, features, strict=True):
+                    key = tuple(prompt.tokens)
+                    self.groups.pop(key)
+                    fields = self.prompts.pop(key)
+                    for question in fields:
+                        question.features["hidden"] = values[question.features["field"]]
+                    self.done += len(fields)
+                self.seconds += time.perf_counter() - start
+                if not self.groups or len(self.groups) % 10 == 0:
+                    self.report(
+                        {
+                            "phase": "encode",
+                            "done": self.done,
+                            "rows": self.total,
+                            "batch_tokens": self.budget,
+                            "seconds": self.seconds,
+                        }
+                    )
+        return not (stop and stop())
+
+    def close(self):
+        self.stream.layers.clear()
+        del self.stream.table
+
+
+def prepare_features(stream, rows: list[TrainSequence], *, batch_tokens: int, report) -> float:
+    load_seconds = load_backbone(stream, report)
+    features = FeatureStream(stream, rows, batch_tokens=batch_tokens, report=report)
+    try:
+        features.ensure(sorted(rows, key=lambda row: len(row.tokens)))
+        return load_seconds + features.seconds
+    finally:
+        features.close()
