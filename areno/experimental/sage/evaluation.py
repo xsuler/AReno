@@ -7,7 +7,7 @@ from collections import Counter
 import torch
 
 from areno.api.models import TrainSequence
-from areno.experimental.wemm.trainer import evaluate
+from areno.experimental.sage.trainer import evaluate
 
 
 def confidence(probs: torch.Tensor, counts: torch.Tensor, ordinal: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

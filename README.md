@@ -123,7 +123,7 @@ areno train \
   --save-path outputs/qwen3-jev
 ```
 
-For WeMM-JEV 27B on one 24 GiB GPU, see the [INT4 decision training example](examples/jev/wemm/README.md).
+For Sage-Decision-1.5-9B on one 24 GiB GPU, see the [BF16 decision training example](examples/jev/sage/README.md).
 
 ### Python SDK
 

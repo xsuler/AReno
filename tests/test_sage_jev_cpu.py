@@ -12,12 +12,12 @@ import torch
 from areno.api import CUDA, get_algorithm, list_algorithms
 from areno.api.models import TrainSequence
 from areno.api.trainer_factory import build_trainer
-from areno.experimental.wemm import wemm_loss
-from areno.experimental.wemm.cache import blocks, choose_budget, limit_memory
-from areno.experimental.wemm.evaluation import decision_report
-from areno.experimental.wemm.protocol import WeMMProtocol
-from areno.experimental.wemm.trainer import WeMMConfig, calibrate, evaluate
-from examples.jev.wemm.banking77 import records, split_rows
+from areno.experimental.sage import sage_loss
+from areno.experimental.sage.cache import blocks, choose_budget, limit_memory
+from areno.experimental.sage.evaluation import decision_report
+from areno.experimental.sage.protocol import SageProtocol
+from areno.experimental.sage.trainer import SageConfig, calibrate, evaluate
+from examples.jev.sage.banking77 import records, split_rows
 
 
 def test_paired_decision_report_uses_option_names():
@@ -41,7 +41,7 @@ def test_paired_decision_report_uses_option_names():
         decision_report(rows, before, (after[0], 1 - labels), 1.5, 1.0)
 
 
-def test_wemm_confidence_bands_and_ordinal_error():
+def test_sage_confidence_bands_and_ordinal_error():
     rows = [
         TrainSequence(tokens=[0], features={"kind": kind, "names": [str(i) for i in range(n)]})
         for kind, n in (("choice", 2), ("noul", 2), ("score", 3))
@@ -61,25 +61,25 @@ def test_wemm_confidence_bands_and_ordinal_error():
 
 
 def test_registration_remains_opt_in(tmp_path):
-    spec = get_algorithm("wemm-jev")
+    spec = get_algorithm("sage-jev")
     assert spec.experimental and not spec.requires_rollout and not spec.requires_reward
-    assert "wemm-jev" not in list_algorithms(include_experimental=False)
-    assert spec.default_loss_fn is wemm_loss
+    assert "sage-jev" not in list_algorithms(include_experimental=False)
+    assert spec.default_loss_fn is sage_loss
     with pytest.raises(ValueError):
-        WeMMConfig(tmp_path, batch_size=3, mini_bs=4)
+        SageConfig(tmp_path, batch_size=3, mini_bs=4)
     batches = []
 
     def train(batch, loss, mini_bs):
-        assert loss is wemm_loss and mini_bs == 2
+        assert loss is sage_loss and mini_bs == 2
         batches.append(len(batch))
         return {}
 
     trainer = build_trainer(
-        WeMMConfig(tmp_path, batch_size=3, mini_bs=2),
+        SageConfig(tmp_path, batch_size=3, mini_bs=2),
         instance=SimpleNamespace(train=train),
         dataset=[TrainSequence(tokens=[i]) for i in range(5)],
         reward_fn=None,
-        loss_fn=wemm_loss,
+        loss_fn=sage_loss,
     )
     events = []
     assert trainer.fit(on_step=events.append) == 2
@@ -88,15 +88,15 @@ def test_registration_remains_opt_in(tmp_path):
 
 
 def test_hosted_run_snapshots_skip_duplicate_last_step_and_disk(tmp_path, monkeypatch):
-    from areno.experimental.wemm import __main__ as runner
+    from areno.experimental.sage import __main__ as runner
 
     rows = [TrainSequence(tokens=[1], features={"names": ["a", "b"]}) for _ in range(4)]
     data = {"train": rows, "dev": rows[:1], "test": rows[:2]}
     protocol = SimpleNamespace(config={"temperature": 1.0})
-    monkeypatch.setattr(runner, "WeMMProtocol", lambda *args: protocol)
+    monkeypatch.setattr(runner, "SageProtocol", lambda *args: protocol)
     monkeypatch.setattr(runner, "read_data", lambda *args: data)
     monkeypatch.setattr(
-        runner, "WeMMBackbone", lambda *args: SimpleNamespace(config=SimpleNamespace(num_hidden_layers=64))
+        runner, "SageBackbone", lambda *args: SimpleNamespace(config=SimpleNamespace(num_hidden_layers=32))
     )
     monkeypatch.setattr(runner, "prepare_features", lambda *args, **kwargs: 0.0)
     monkeypatch.setattr(runner, "limit_memory", lambda *args: 1)
@@ -167,7 +167,7 @@ def test_explicit_sdk_backend(monkeypatch):
     )
     sdk = Trainer(1, "unused", backend_type=CUDA, backend_factory=lambda: backend)
     sdk.init()
-    assert sdk.train([], wemm_loss)["index"] == 0
+    assert sdk.train([], sage_loss)["index"] == 0
     sdk.close()
     assert events == [1, "closed"]
 
@@ -175,7 +175,7 @@ def test_explicit_sdk_backend(monkeypatch):
 def test_loss_masks_padding_and_handles_soft_labels():
     logits = torch.tensor([[2.0, 0.5, -torch.inf], [-1.0, 0.0, 3.0]], requires_grad=True)
     target = torch.tensor([[0.8, 0.2, 0.0], [0.0, 0.0, 1.0]])
-    loss = wemm_loss(target, logits)
+    loss = sage_loss(target, logits)
     expected = -(target[0, :2] @ logits[0, :2].log_softmax(0) + logits[1].log_softmax(0)[2]) / 2
     torch.testing.assert_close(loss, expected)
     loss.backward()
@@ -186,18 +186,31 @@ def test_loss_masks_padding_and_handles_soft_labels():
 
 
 def test_text_rendering_boundaries_and_option_order():
-    protocol = WeMMProtocol.__new__(WeMMProtocol)
+    protocol = SageProtocol.__new__(SageProtocol)
     protocol.codes = ["A", "B", "C"]
     protocol.max_length = 1024
-    protocol._ids = lambda text: list(text.encode())
+    from areno.experimental.sage.protocol import MARKER_ID
+
+    def encode(text):
+        return [MARKER_ID if c == "\0" else ord(c) for c in text.replace("<decision>", "\0")]
+
+    protocol._ids = encode
     choice = {"type": "choice", "instructions": " Which? ", "criteria": {"red": "hot\n  color", "blue": None}}
     row = protocol.encode(" x ", choice, {"red": 0.9, "blue": 0.1}, rng=random.Random(1))
-    prompt = bytes(row.tokens).decode()
-    assert "<|im_start|>user\nState:\n x \n\nQuestion:\n Which? \n\nOptions:" in prompt
+    prompt = "".join(chr(i) if i != MARKER_ID else "<decision>" for i in row.tokens)
+    assert '## State\n" x "\n## Decision schema\nanswer:  Which? ' in prompt
     assert row.features["names"] == ["blue", "red"]
     assert row.features["target"] == [0.1, 0.9]
-    assert "A: blue\nB: red: hot\n  color\n" in prompt
-    assert prompt.endswith("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert "    A = blue: None\n    B = red: hot\n  color\n" in prompt
+    assert prompt.endswith('assistant\n<think>\n\n</think>\n\n{\n    "answer": "<decision>"\n}<|im_end|>\n')
+    assert row.tokens[row.features["position"] + 1] == MARKER_ID
+    multi = {"state": "x", "questions": {"c": choice, "ok": {"type": "noul"}}}
+    first, second = protocol.render(multi, {"c": "blue", "ok": True})
+    assert first.tokens == second.tokens and first.features["position"] < second.features["position"]
+    assert second.features["field"] == 1
+    assert first.tokens == protocol.render(multi, {"ok": False})[0].tokens
+    with pytest.raises(ValueError, match="reserved"):
+        protocol.encode("<decision>", choice)
     with pytest.raises(ValueError, match="reserved"):
         protocol.encode("<|im_start|>", choice)
     with pytest.raises(ValueError, match="distinct"):
@@ -265,28 +278,13 @@ def test_budget_probe_recovers_from_oom():
     assert choose_budget(None, rows, 4096, encode=probe) == 512
 
 
-def test_groupwise_quantization_contract():
-    pytest.importorskip("triton")
-    from areno.models.qwen3_5.wemm import GROUP, quantize_rows
-
-    w = torch.arange(256).view(2, 128).float()
-    w[1].fill_(-0.6)
-    codes, params = quantize_rows(w)
-    assert codes.shape == (2, 64) and params.shape == (2, 2, 2)
-    pairs = torch.stack([codes >> 4, codes & 15], dim=-1).float().reshape(2, 2, GROUP)
-    scale, midpoint = params.transpose(0, 1).float().unbind(-1)
-    decoded = ((pairs - 8) * scale[:, :, None] + midpoint[:, :, None]).reshape_as(w)
-    torch.testing.assert_close(w[:1], decoded[:1], rtol=0, atol=2.25)
-    torch.testing.assert_close(w[1:], decoded[1:], rtol=0, atol=0.002)
-
-
-def test_native_wemm_matches_noncausal_reference_and_restores_gradients(tmp_path):
+def test_native_sage_matches_noncausal_reference_and_restores_gradients(tmp_path):
     pytest.importorskip("triton")
     from safetensors.torch import save_file
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextConfig, Qwen3_5TextModel
 
     from areno import LoraConfig
-    from areno.models.qwen3_5.wemm import TARGETS, DecisionTail, WeMMBackbone
+    from areno.models.qwen3_5.sage import TARGETS, DecisionTail, SageBackbone
 
     torch.manual_seed(86)
     cfg = dict(
@@ -314,19 +312,21 @@ def test_native_wemm_matches_noncausal_reference_and_restores_gradients(tmp_path
     )
     ref = Qwen3_5TextModel(Qwen3_5TextConfig(**cfg, attn_implementation="sdpa")).eval()
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "text_config": cfg}))
-    save_file(
-        {"language_model." + k: v.contiguous() for k, v in ref.state_dict().items()}, tmp_path / "model.safetensors"
-    )
-    readout = torch.randn(3, 32)
-    save_file({"weight": readout}, tmp_path / "readout.safetensors")
-    stream = WeMMBackbone(tmp_path, torch.device("cpu"), 64, quantize=False)
+    state = {"model.language_model." + k: v.contiguous() for k, v in ref.state_dict().items()}
+    state["lm_head.weight"] = torch.randn(64, 32)
+    readout = state["lm_head.weight"][[9, 2, 23]]
+    save_file(state, tmp_path / "model.safetensors")
+    stream = SageBackbone(tmp_path, torch.device("cpu"), 64)
     stream.load()
     lora = LoraConfig(rank=4, alpha=8, target_modules=TARGETS)
-    decision = {"codes": ["A", "B", "C"], "temperature": 1.0}
+    decision = {"codes": ["A", "B", "C"], "token_ids": [9, 2, 23], "temperature": 1.0}
     tail = DecisionTail(stream, decision.copy(), lora, 1)
     ids = torch.tensor([[3, 4, 5, 6, 7], [7, 9, 10, 0, 0]])
     lens = torch.tensor([5, 3])
-    rows = stream.features(stream.embed(ids), lens)
+    markers = torch.tensor([3, 1])
+    rows = stream.features(stream.embed(ids), lens, markers)
+    pairs = stream.features(stream.embed(ids), lens, torch.stack([markers, markers - 1], dim=1))
+    torch.testing.assert_close(pairs[::2], rows)
     with torch.no_grad():
         expected = []
         for row, length in zip(ids, lens, strict=True):
@@ -336,13 +336,13 @@ def test_native_wemm_matches_noncausal_reference_and_restores_gradients(tmp_path
             for i, layer in enumerate(ref.layers):
                 keys = torch.ones((1, 1, 1, length), dtype=torch.bool) if i != 1 else None
                 x = layer(x, position_embeddings=rope, attention_mask=keys, position_ids=positions, use_cache=False)
-            expected.append(ref.norm(x)[0, -1] @ readout.T)
+            expected.append(ref.norm(x)[0, -2] @ readout.T)
     output = tail(rows)
     torch.testing.assert_close(output, torch.stack(expected), rtol=1e-4, atol=3e-5)
     assert tail(rows, lens - 1)[1, 2].isneginf()
     ids[1, 3:] = torch.tensor([51, 50])
-    torch.testing.assert_close(stream.features(stream.embed(ids), lens), rows)
-    loss = wemm_loss(torch.tensor([[1.0, 0, 0], [0.0, 1, 0]]), output)
+    torch.testing.assert_close(stream.features(stream.embed(ids), lens, markers), rows)
+    loss = sage_loss(torch.tensor([[1.0, 0, 0], [0.0, 1, 0]]), output)
     loss.backward()
     assert tail.readout.grad.abs().sum() > 0
     assert all(p.lora_B.grad.abs().sum() > 0 for p in tail.adapters.slots.values())

@@ -16,14 +16,14 @@ from areno.api.models import TrainSequence
 
 
 @dataclass(frozen=True)
-class WeMMConfig:
+class SageConfig:
     save_path: Path
     batch_size: int = 64
     mini_bs: int = 16
     epochs: int = 1
     lr: float = 1e-4
     seed: int = 20260920
-    algo: str = "wemm-jev"
+    algo: str = "sage-jev"
 
     def __post_init__(self):
         if not 0 < self.mini_bs <= self.batch_size or self.epochs < 1 or not 0 < self.lr < math.inf:
@@ -47,27 +47,27 @@ def _batch(model, rows: list[TrainSequence]):
     return model(hidden, counts), target
 
 
-class WeMMBackend(Backend):
+class SageBackend(Backend):
     """Keep frozen feature extraction outside the optimizer's lifetime."""
 
-    def __init__(self, model, config: WeMMConfig, train_size: int, base_ref: str):
+    def __init__(self, model, config: SageConfig, train_size: int, base_ref: str):
         self.model, self.config, self.base_ref = model, config, base_ref
         self.total = math.ceil(train_size / config.batch_size) * config.epochs
         self.params = [p for p in model.parameters() if p.requires_grad]
 
     @classmethod
     def capabilities(cls):
-        return BackendCapabilities(algorithms=frozenset({"wemm-jev"}))
+        return BackendCapabilities(algorithms=frozenset({"sage-jev"}))
 
     def initialize(self, ctx):
         if ctx.world_size != 1:
-            raise ValueError("WeMM JEV requires one device")
+            raise ValueError("Sage JEV requires one device")
         self.optimizer = torch.optim.AdamW(
             self.params, lr=self.config.lr, weight_decay=0.0, fused=self.model.readout.is_cuda
         )
 
     def rollout_batch(self, *args, **kwargs):
-        raise NotImplementedError("WeMM JEV is an offline decision model")
+        raise NotImplementedError("Sage JEV is an offline decision model")
 
     def train(self, ctx, batch_data, loss_fn, mini_bs, gradient_accumulation_steps=None):
         size = len(batch_data)
@@ -99,10 +99,10 @@ class WeMMBackend(Backend):
         self.optimizer = None
 
 
-class WeMMTrainer:
-    def __init__(self, config: WeMMConfig, *, instance, dataset, reward_fn, loss_fn):
-        if not isinstance(config, WeMMConfig):
-            raise ValueError("use python -m areno.experimental.wemm for the WeMM-JEV backend")
+class SageTrainer:
+    def __init__(self, config: SageConfig, *, instance, dataset, reward_fn, loss_fn):
+        if not isinstance(config, SageConfig):
+            raise ValueError("use python -m areno.experimental.sage for the Sage-Decision backend")
         if not dataset or reward_fn is not None:
             raise ValueError("expected labeled decision rows and no reward function")
         self.config, self.instance, self.dataset, self.loss_fn = config, instance, dataset, loss_fn
@@ -153,14 +153,14 @@ def calibrate(logits, targets) -> float:
 
 @torch.no_grad()
 def evaluate(logits, target, temperature):
-    from areno.experimental.wemm import wemm_loss
+    from areno.experimental.sage import sage_loss
 
     scaled = logits / temperature
     probs = scaled.softmax(-1)
     return {
         "samples": len(target),
         "accuracy": float((probs.argmax(-1) == target.argmax(-1)).float().mean()),
-        "nll": float(wemm_loss(target, scaled)),
+        "nll": float(sage_loss(target, scaled)),
         "brier": float((probs - target).square().sum(-1).mean()),
         "temperature": float(temperature),
     }

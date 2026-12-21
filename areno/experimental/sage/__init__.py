@@ -1,24 +1,24 @@
-"""Offline answer-only WeMM-JEV training, discovered by AReno's registry."""
+"""Offline answer-only Sage-Decision training, discovered by AReno's registry."""
 
 from areno.api.algorithms import AlgorithmSpec, register_algorithm
 
-MODEL = "isLinXu/WeMM-JEV"
-REVISION = "844868eeea7083ff920bcce5c694b6b2530a3a42"
+MODEL = "internlm/Sage-Decision-1.5-9B"
+REVISION = "0ff9435aca4c1bb4048224085e67606748a417b2"
 FILES = [
     "config.json",
-    "decision_config.json",
-    "chat_template.jinja",
     "tokenizer.json",
     "tokenizer_config.json",
+    "added_tokens.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
     "model.safetensors.index.json",
-    "readout.safetensors",
-    "preprocessor_config.json",
-    "video_preprocessor_config.json",
-    *(f"model-{shard:05d}-of-00011.safetensors" for shard in range(1, 12)),
+    "LICENSE",
+    "LICENSE-QWEN",
+    *(f"model-language-{shard:04d}-save_rank0.safetensors" for shard in range(1, 6)),
 ]
 
 
-def wemm_loss(targets, logits):
+def sage_loss(targets, logits):
     """Masked categorical CE for hard and distribution-valued JEV labels."""
     import torch
 
@@ -28,16 +28,16 @@ def wemm_loss(targets, logits):
 
 
 def _trainer():
-    from areno.experimental.wemm.trainer import WeMMTrainer
+    from areno.experimental.sage.trainer import SageTrainer
 
-    return WeMMTrainer
+    return SageTrainer
 
 
 register_algorithm(
     AlgorithmSpec(
-        name="wemm-jev",
+        name="sage-jev",
         trainer_cls=_trainer,
-        default_loss_fn=wemm_loss,
+        default_loss_fn=sage_loss,
         requires_rollout=False,
         requires_reward=False,
         experimental=True,

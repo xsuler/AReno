@@ -1,4 +1,4 @@
-"""Adapt the WeMM-JEV 27B decision checkpoint on local JEV JSONL."""
+"""Adapt the Sage-Decision-1.5-9B decision checkpoint on local JEV JSONL."""
 
 from __future__ import annotations
 
@@ -18,20 +18,20 @@ import torch
 from areno import LoraConfig, Trainer
 from areno.api import CUDA, get_algorithm
 from areno.api.trainer_factory import build_trainer
-from areno.experimental.wemm import MODEL
-from areno.experimental.wemm.cache import inputs, limit_memory, prepare_features
-from areno.experimental.wemm.evaluation import decision_report
-from areno.experimental.wemm.protocol import WeMMProtocol
-from areno.experimental.wemm.trainer import WeMMBackend, WeMMConfig, calibrate, evaluate, predictions
-from areno.models.qwen3_5.wemm import TARGETS, DecisionTail, WeMMBackbone
+from areno.experimental.sage import MODEL
+from areno.experimental.sage.cache import limit_memory, prepare_features
+from areno.experimental.sage.evaluation import decision_report
+from areno.experimental.sage.protocol import SageProtocol
+from areno.experimental.sage.trainer import SageBackend, SageConfig, calibrate, evaluate, predictions
+from areno.models.qwen3_5.sage import TARGETS, DecisionTail, SageBackbone
 
 
 def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ckpt", type=Path, required=True, help="Local ModelScope snapshot with readout.safetensors")
+    parser.add_argument("--ckpt", type=Path, required=True, help="Local Sage-Decision-1.5-9B text snapshot")
     parser.add_argument("--dataset", type=Path, required=True, help="JEV JSONL with train, dev and test splits")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--max-length", type=int, default=768)
+    parser.add_argument("--max-length", type=int, default=1536)
     parser.add_argument("--rank", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--mini-bs", type=int, default=16)
@@ -39,12 +39,11 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--seed", type=int, default=20260920)
     parser.add_argument("--batch-tokens", type=int, default=4096, help="Padded tokens per frozen forward")
-    parser.add_argument("--compare-bf16", type=int, default=0, help="Also score up to 32 test cases with streamed BF16")
     parser.add_argument("--reserve-gib", type=float, default=6, help="Leave this much VRAM free, plus 1 GiB for CUDA")
     return parser.parse_args(argv)
 
 
-def read_data(file: Path, protocol: WeMMProtocol, seed: int):
+def read_data(file: Path, protocol: SageProtocol, seed: int):
     splits = {"train": [], "dev": [], "test": []}
     rng = random.Random(seed)
     with file.open(encoding="utf-8") as handle:
@@ -62,25 +61,6 @@ def read_data(file: Path, protocol: WeMMProtocol, seed: int):
     return splits
 
 
-@torch.no_grad()
-def compare_precision(args, rows, tail, quantized, device):
-    ref = WeMMBackbone(args.ckpt, device, args.max_length, quantize=False)
-    ref.table = ref.index.get_tensor("language_model.embed_tokens.weight")
-    ids, lengths = inputs(rows, device)
-    hidden = ref.features(ref.embed(ids), lengths)
-    counts = torch.tensor([len(r.features["names"]) for r in rows], device=device)
-    original = tail(hidden, counts).cpu()
-    new = quantized[: len(rows)]
-    gold = torch.tensor([r.features["target"].index(max(r.features["target"])) for r in rows])
-    return {
-        "samples": len(rows),
-        "bf16_accuracy": float((original.argmax(-1) == gold).float().mean()),
-        "int4_accuracy": float((new.argmax(-1) == gold).float().mean()),
-        "agreement": float((original.argmax(-1) == new.argmax(-1)).float().mean()),
-        "mean_max_probability_error": float((original.softmax(-1) - new.softmax(-1)).abs().amax(-1).mean()),
-    }
-
-
 def run(
     argv: list[str] | None = None,
     *,
@@ -92,12 +72,10 @@ def run(
     if save_interval < 0 or (save_interval and on_checkpoint is None):
         raise ValueError("a positive interval requires a checkpoint sink")
     args = parse_args(argv)
-    if not 0 <= args.compare_bf16 <= 32:
-        raise ValueError("compare-bf16 must be in 0..32")
     start = time.perf_counter()
-    cfg = WeMMConfig(args.output, args.batch_size, args.mini_bs, args.epochs, args.lr, args.seed)
+    cfg = SageConfig(args.output, args.batch_size, args.mini_bs, args.epochs, args.lr, args.seed)
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-        raise RuntimeError("WeMM JEV requires one BF16 CUDA device")
+        raise RuntimeError("Sage JEV requires one BF16 CUDA device")
     device = torch.device("cuda", 0)
     cap = limit_memory(device, args.reserve_gib)
     torch.set_num_threads(min(4, torch.get_num_threads()))
@@ -114,10 +92,10 @@ def run(
         if on_event is not None:
             on_event(data)
 
-    protocol = WeMMProtocol(args.ckpt, args.max_length)
+    protocol = SageProtocol(args.ckpt, args.max_length)
     splits = read_data(args.dataset, protocol, cfg.seed)
     rows = [row for group in splits.values() for row in group]
-    stream = WeMMBackbone(args.ckpt, device, args.max_length)
+    stream = SageBackbone(args.ckpt, device, args.max_length)
     lora = LoraConfig(rank=args.rank, alpha=2 * args.rank, target_modules=TARGETS)
     summary = {
         "gpu": torch.cuda.get_device_name(device),
@@ -133,7 +111,7 @@ def run(
         "options": dict(Counter(len(r.features["names"]) for r in rows)),
         "layers": stream.config.num_hidden_layers,
         "train_layers": 1,
-        "quantization": "INT4 group 64, BF16 final layer",
+        "precision": "BF16 backbone, FP32 adapters and readout",
         "rank": args.rank,
         "seed": cfg.seed,
         "lr": cfg.lr,
@@ -156,7 +134,7 @@ def run(
         world_size=1,
         model_path=str(args.ckpt),
         backend_type=CUDA,
-        backend_factory=partial(WeMMBackend, tail, cfg, len(splits["train"]), MODEL),
+        backend_factory=partial(SageBackend, tail, cfg, len(splits["train"]), MODEL),
         metrics_log_dir=str(cfg.save_path / "tensorboard"),
     )
     loop = build_trainer(
@@ -180,11 +158,6 @@ def run(
         before = predictions(tail, splits["test"], cfg.mini_bs)
         summary["base_test"] = evaluate(*before, protocol.config["temperature"])
         report({"phase": "before", **summary["base_test"]})
-        if args.compare_bf16:
-            summary["precision_check"] = compare_precision(
-                args, splits["test"][: args.compare_bf16], tail, before[0], device
-            )
-            report({"phase": "precision", **summary["precision_check"]})
         training = time.perf_counter()
         summary["steps"] = loop.fit(on_step=step_complete)
         torch.cuda.synchronize(device)

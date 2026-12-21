@@ -1,4 +1,4 @@
-"""Bounded execution and in-memory, answer-only activations for WeMM-JEV."""
+"""Bounded execution and in-memory, answer-only activations for Sage-Decision."""
 
 from __future__ import annotations
 
@@ -44,12 +44,13 @@ def blocks(rows: list[TrainSequence], budget: int):
 def inputs(rows, device):
     ids = pad_sequence([torch.tensor(row.tokens) for row in rows], batch_first=True)
     lengths = torch.tensor([len(row.tokens) for row in rows], device=device)
-    return ids, lengths
+    positions = torch.tensor([row.features["position"] for row in rows], device=device)
+    return ids, lengths, positions
 
 
 def _encode(stream, rows):
-    ids, lengths = inputs(rows, stream.device)
-    return stream.features(stream.embed(ids), lengths).cpu()
+    ids, lengths, positions = inputs(rows, stream.device)
+    return stream.features(stream.embed(ids), lengths, positions).cpu()
 
 
 def choose_budget(stream, rows, maximum: int, *, encode=_encode) -> int:
@@ -107,7 +108,7 @@ def prepare_features(stream, rows: list[TrainSequence], *, batch_tokens: int, re
             pending.extend((group[half:], group[:half]))
             continue
         if not torch.isfinite(features).all():
-            raise FloatingPointError("non-finite frozen WeMM features")
+            raise FloatingPointError("non-finite frozen Sage features")
         for row, value in zip(group, features, strict=True):
             row.features["hidden"] = value
         done += len(group)
