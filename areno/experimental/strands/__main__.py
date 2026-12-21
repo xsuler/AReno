@@ -18,6 +18,7 @@ from areno.api import CUDA, get_algorithm
 from areno.api.trainer_factory import build_trainer
 from areno.experimental.strands import MODEL
 from areno.experimental.strands.cache import limit_memory, prepare_features
+from areno.experimental.strands.evaluation import decision_report
 from areno.experimental.strands.protocol import StrandsProtocol
 from areno.experimental.strands.trainer import StrandsBackend, StrandsConfig, calibrate, evaluate, predictions
 from areno.models.gemma4.strands import DecisionTail, GemmaStream
@@ -165,6 +166,12 @@ def main():
     after = predictions(restored, splits["test"], cfg.mini_bs)
     summary["adapted_test"] = evaluate(*after, restored.decision["temperature"])
     summary["uncalibrated_test"] = evaluate(*after, 1.0)
+    comparison = decision_report(
+        splits["test"], before, after, protocol.config["temperature"], restored.decision["temperature"]
+    )
+    (cfg.save_path / "evaluation.json").write_text(
+        json.dumps(comparison, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
     summary["elapsed_seconds"] = time.perf_counter() - start
     summary["max_allocated_mib"] = torch.cuda.max_memory_allocated() / 2**20
     summary["max_reserved_mib"] = torch.cuda.max_memory_reserved() / 2**20

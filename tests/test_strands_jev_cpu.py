@@ -14,9 +14,31 @@ from areno.api.models import TrainSequence
 from areno.api.trainer_factory import build_trainer
 from areno.experimental.strands import strands_loss
 from areno.experimental.strands.cache import blocks, limit_memory, prepare_features
+from areno.experimental.strands.evaluation import decision_report
 from areno.experimental.strands.protocol import StrandsProtocol
 from areno.experimental.strands.trainer import StrandsBackend, StrandsConfig, calibrate, evaluate
 from examples.jev.strands.banking77 import records, split_rows
+
+
+def test_paired_decision_report_uses_option_names():
+    rows = [
+        TrainSequence(tokens=[0], features={"names": names, "state": "private"})
+        for names in (["a", "b"], ["b", "a"], ["a", "b"], ["b", "a"])
+    ]
+    labels = torch.tensor([[1.0, 0.0]] * 4)
+    before = (torch.tensor([[0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [1.0, 0.0]]), labels)
+    after = (torch.tensor([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 1.0]]), labels)
+    report = decision_report(rows, before, after, 1.5, 1.0)
+    assert report["base"]["accuracy"] == 0.5
+    assert report["adapted"]["accuracy"] == 0.75
+    assert report["base"]["macro_f1"] == 0.5
+    assert report["adapted"]["macro_f1"] == pytest.approx((4 / 5 + 2 / 3) / 2)
+    assert report["improved"] == 2 and report["regressed"] == 1
+    assert report["confusions"] == [{"actual": "b", "predicted": "a", "count": 1}]
+    assert report["mistakes"] == [{"index": 4, "actual": "b", "base": "b", "adapted": "a"}]
+    assert "private" not in json.dumps(report)
+    with pytest.raises(ValueError, match="targets"):
+        decision_report(rows, before, (after[0], 1 - labels), 1.5, 1.0)
 
 
 def test_registration_remains_opt_in(tmp_path):
